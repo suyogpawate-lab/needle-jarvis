@@ -1,0 +1,6 @@
+{
+  "name": "JARVIS",
+  "description": "Standalone Android JARVIS assistant with all 7 neural TTS engines, wake word, floating AssistiveTouch-style bubble over other apps, in-app AI provider config, and Termux bridge for coding tasks.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
