@@ -21,9 +21,6 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Accept Android SDK licenses
-        run: yes | sdkmanager --licenses >/dev/null 2>&1 || true
-
       - name: Prepare debug signing keystore
         run: |
           if [ -f debug.keystore.base64 ]; then
@@ -43,6 +40,7 @@ jobs:
       - name: Build Debug APK
         run: |
           chmod +x gradlew
+          yes | sdkmanager --licenses || true
           ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
       - name: Upload JARVIS APK
