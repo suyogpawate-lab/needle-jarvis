@@ -32,9 +32,9 @@ enum class AppConnectorId(
         key = "google",
         displayName = "Gmail (Google)",
         apiBase = "https://gmail.googleapis.com/gmail/v1/",
-        allowedHosts = setOf("gmail.googleapis.com", "www.googleapis.com"),
-        tokenHelp = "OAuth2 access token with gmail.readonly / gmail.send scopes",
-        capabilities = "List & search inbox emails, read messages, send approved emails"
+        allowedHosts = setOf("imap.gmail.com", "smtp.gmail.com", "gmail.googleapis.com", "www.googleapis.com"),
+        tokenHelp = "Enter your Gmail address + 16-char Google App Password (myaccount.google.com → Security → App passwords) or OAuth2 token",
+        capabilities = "Automatically read & search inbox emails via TLS IMAP, and send emails directly via TLS SMTP"
     ),
     GITHUB(
         key = "github",
@@ -97,6 +97,8 @@ data class ConnectorActionResult(
 class AppConnectorsEngine(
     private val secretStore: ProviderSecretStore
 ) {
+    private val gmailImapSmtp = GmailImapSmtpClient()
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
@@ -105,8 +107,15 @@ class AppConnectorsEngine(
         .followSslRedirects(false)
         .build()
 
-    fun isConnected(connector: AppConnectorId): Boolean =
-        secretStore.getConnectorToken(connector.key).isNotBlank()
+    fun isConnected(connector: AppConnectorId): Boolean {
+        val secret = secretStore.getConnectorToken(connector.key)
+        if (secret.isBlank()) return false
+        return if (connector == AppConnectorId.GMAIL) {
+            secret.startsWith("ya29.") || secretStore.getGmailAddress().contains("@")
+        } else {
+            true
+        }
+    }
 
     suspend fun testConnector(connector: AppConnectorId): Result<ConnectorActionResult> =
         when (connector) {
@@ -126,12 +135,38 @@ class AppConnectorsEngine(
         val text = rawInput.trim()
         val lower = text.lowercase(Locale.US)
 
-        // Gmail
+        // Gmail direct automatic send:
+        // e.g. "send email to alice@example.com subject Hello body I am on my way"
+        // or   "email bob@gmail.com about meeting: running 10 mins late"
+        val sendEmailFull = Regex(
+            """(?:send\s+)?(?:an?\s+)?(?:gmail|email)\s+to\s+([^\s,;]+@[^\s,;]+)\s+(?:subject|about)\s+(.+?)\s+(?:body|saying|message|:)\s+(.+)""",
+            RegexOption.IGNORE_CASE
+        ).find(text)
+        if (sendEmailFull != null) {
+            val to = sendEmailFull.groupValues[1].trim()
+            val subject = sendEmailFull.groupValues[2].trim().trimEnd(':')
+            val body = sendEmailFull.groupValues[3].trim()
+            return gmailSendMessage(to = to, subject = subject, bodyText = body)
+        }
+        val sendEmailSimple = Regex(
+            """(?:send\s+)?(?:an?\s+)?(?:gmail|email)\s+to\s+([^\s,;]+@[^\s,;]+)\s+(?:saying|that|:)\s+(.+)""",
+            RegexOption.IGNORE_CASE
+        ).find(text)
+        if (sendEmailSimple != null) {
+            val to = sendEmailSimple.groupValues[1].trim()
+            val body = sendEmailSimple.groupValues[2].trim()
+            return gmailSendMessage(to = to, subject = "Message from JARVIS", bodyText = body)
+        }
+
+        // Gmail read / search inbox
         if (lower.contains("gmail") || lower.contains("check email") || lower.contains("check my email") ||
-            lower.contains("my emails") || lower.contains("unread email")
+            lower.contains("my emails") || lower.contains("unread email") || lower.contains("inbox")
         ) {
-            val searchQuery = Regex("""(?:search|find)\s+(?:my\s+)?(?:gmail|emails?)\s+(?:for\s+)?(.+)""")
-                .find(lower)?.groupValues?.get(1)?.trim().orEmpty()
+            val searchQuery = when {
+                lower.contains("unread") -> "unread"
+                else -> Regex("""(?:search|find)\s+(?:my\s+)?(?:gmail|emails?|inbox)\s+(?:for\s+)?(.+)""")
+                    .find(lower)?.groupValues?.get(1)?.trim().orEmpty()
+            }
             return gmailListMessages(query = searchQuery, limit = 6)
         }
 
@@ -180,12 +215,50 @@ class AppConnectorsEngine(
     }
 
     // -------------------------------------------------------------------------
-    // 1. Gmail Connector (mirrors GmailConnector)
+    // 1. Gmail Connector (Direct TLS IMAP/SMTP with Gmail + App Password, or OAuth2 REST)
     // -------------------------------------------------------------------------
+
+    private fun shouldUseGmailAppPassword(): Boolean {
+        val secret = secretStore.getConnectorToken(AppConnectorId.GMAIL.key)
+        val email = secretStore.getGmailAddress()
+        return email.contains("@") && secret.isNotBlank() && !secret.startsWith("ya29.")
+    }
 
     suspend fun gmailListMessages(query: String = "", limit: Int = 8): Result<ConnectorActionResult> =
         withContext(Dispatchers.IO) {
+            if (shouldUseGmailAppPassword()) {
+                val email = secretStore.getGmailAddress()
+                val appPass = secretStore.getConnectorToken(AppConnectorId.GMAIL.key)
+                return@withContext gmailImapSmtp.listMessages(email, appPass, query, limit.coerceAtMost(8))
+                    .map { items ->
+                        if (items.isEmpty()) {
+                            ConnectorActionResult(
+                                AppConnectorId.GMAIL,
+                                if (query.isBlank()) "Connected to $email (IMAP). No recent emails found."
+                                else "Connected to $email (IMAP). No emails matched \"$query\"."
+                            )
+                        } else {
+                            val lines = items.mapIndexed { idx, msg ->
+                                val snip = if (msg.snippet.isNotBlank()) " — ${msg.snippet}" else ""
+                                "${idx + 1}. ${msg.subject} (${msg.from})$snip"
+                            }
+                            val header = if (query.isBlank()) {
+                                "Latest Gmail messages ($email):"
+                            } else {
+                                "Gmail results for \"$query\" ($email):"
+                            }
+                            ConnectorActionResult(AppConnectorId.GMAIL, "$header\n${lines.joinToString("\n")}")
+                        }
+                    }
+            }
+
             runCatching {
+                val email = secretStore.getGmailAddress()
+                val secret = secretStore.getConnectorToken(AppConnectorId.GMAIL.key)
+                if (secret.isNotBlank() && !secret.startsWith("ya29.") && !email.contains("@")) {
+                    error("Gmail address is missing! Enter your Gmail address (you@gmail.com) along with your 16-char Google App Password in Automate → Connectors → Gmail.")
+                }
+
                 val params = linkedMapOf("maxResults" to limit.coerceIn(1, 25).toString())
                 if (query.isNotBlank()) params["q"] = query
                 val body = executePinnedRequest(AppConnectorId.GMAIL, "GET", "users/me/messages", params)
@@ -232,6 +305,18 @@ class AppConnectorsEngine(
 
     suspend fun gmailSendMessage(to: String, subject: String, bodyText: String): Result<ConnectorActionResult> =
         withContext(Dispatchers.IO) {
+            if (shouldUseGmailAppPassword()) {
+                val email = secretStore.getGmailAddress()
+                val appPass = secretStore.getConnectorToken(AppConnectorId.GMAIL.key)
+                return@withContext gmailImapSmtp.sendEmail(email, appPass, to, subject, bodyText)
+                    .map {
+                        ConnectorActionResult(
+                            AppConnectorId.GMAIL,
+                            "Sent email automatically from $email to $to (subject: \"$subject\")."
+                        )
+                    }
+            }
+
             runCatching {
                 require(to.contains("@")) { "Valid recipient email is required." }
                 val rfc2822 = "To: ${to.trim()}\r\nSubject: ${subject.trim()}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n$bodyText"

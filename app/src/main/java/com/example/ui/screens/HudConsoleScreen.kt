@@ -108,6 +108,8 @@ fun HudConsoleScreen(
     onSendCommand: (String) -> Unit,
     onSpeakMessage: (String) -> Unit,
     onDecideApproval: (PendingApproval, Boolean) -> Unit,
+    onSendWhatsAppReply: (pendingId: String, customReply: String?) -> Unit,
+    onDismissWhatsAppReply: (String) -> Unit,
     onCancelScheduled: (String) -> Unit,
     onRefreshHealth: () -> Unit,
     onClearChat: () -> Unit,
@@ -441,6 +443,21 @@ fun HudConsoleScreen(
                         approval = approval,
                         onApprove = { onDecideApproval(approval, true) },
                         onDeny = { onDecideApproval(approval, false) }
+                    )
+                }
+            }
+        }
+
+        // Proactive WhatsApp Consent / Missing-Context / User-Required Input Card
+        AnimatedVisibility(visible = uiState.whatsAppPendingReplies.isNotEmpty()) {
+            val topPending = uiState.whatsAppPendingReplies.firstOrNull()
+            if (topPending != null) {
+                Column(modifier = Modifier.padding(top = 8.dp)) {
+                    PendingWhatsAppCard(
+                        theme = theme,
+                        item = topPending,
+                        onSendReply = { custom -> onSendWhatsAppReply(topPending.id, custom) },
+                        onDismiss = { onDismissWhatsAppReply(topPending.id) }
                     )
                 }
             }

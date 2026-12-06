@@ -15,6 +15,7 @@ import com.example.automation.AutomationOutcome
 import com.example.data.JarvisSettingsRepository
 import com.example.data.ProviderApiKeys
 import com.example.data.ProviderSecretStore
+import com.example.data.UserMemoryExtractor
 import com.example.integrations.AppConnectorId
 import com.example.integrations.AppConnectorsEngine
 import com.example.model.ChatMessage
@@ -50,10 +51,18 @@ import com.example.voice.TtsPackStatus
 import com.example.voice.VoiceSessionMode
 import com.example.voice.WakeWordEngine
 import com.example.voice.WakeWordFilter
+import com.example.whatsapp.BaileysBridgeStatus
+import com.example.whatsapp.JarvisBaileysBridgeClient
+import com.example.whatsapp.JarvisWhatsAppAlertNotifier
+import com.example.whatsapp.JarvisWhatsAppBridgeService
 import com.example.whatsapp.PendingWhatsAppReply
 import com.example.whatsapp.WhatsAppActivityEntry
 import com.example.whatsapp.WhatsAppAutoReplyBus
 import com.example.whatsapp.WhatsAppAutoReplyConfig
+import com.example.whatsapp.WhatsAppContextTurn
+import com.example.whatsapp.WhatsAppOutgoingDispatcher
+import com.example.whatsapp.WhatsAppOutgoingResult
+import com.example.whatsapp.WhatsAppTransportMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
@@ -109,11 +118,13 @@ data class JarvisUiState(
     val ragStatusMessage: String? = null,
     // Official Host-Pinned App Connectors
     val connectedConnectors: Set<String> = emptySet(),
+    val gmailAddress: String = "",
     val connectorTestStatus: Map<String, String> = emptyMap(),
     val testingConnectorKey: String? = null,
-    // WhatsApp Auto-Reply (DMs Only + Selected Groups Discussion)
+    // WhatsApp Auto-Reply (DMs Only + Selected Groups Discussion + Direct Baileys Bridge)
     val whatsAppConfig: WhatsAppAutoReplyConfig = WhatsAppAutoReplyConfig(),
     val whatsAppListenerConnected: Boolean = false,
+    val baileysStatus: BaileysBridgeStatus = BaileysBridgeStatus(),
     val whatsAppDiscoveredGroups: List<String> = emptyList(),
     val whatsAppPendingReplies: List<PendingWhatsAppReply> = emptyList(),
     val whatsAppActivity: List<WhatsAppActivityEntry> = emptyList()
@@ -147,6 +158,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private val ttsModelManager = TtsModelManager(application)
     private val ragHub = LocalRagKnowledgeHub(application)
     private val connectorsEngine = AppConnectorsEngine(secretStore)
+    private val baileysClient = JarvisBaileysBridgeClient()
+    private val whatsAppOutgoing = WhatsAppOutgoingDispatcher(application, secretStore)
 
     @Volatile
     private var openConversationAfterTts = false
@@ -295,9 +308,17 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 ),
                 ragDocuments = ragHub.currentDocuments(),
                 connectedConnectors = secretStore.connectedConnectorsFlow.value,
+                gmailAddress = secretStore.getGmailAddress(),
                 whatsAppConfig = initialWaConfig,
-                whatsAppListenerConnected = WhatsAppAutoReplyBus.isListenerConnected.value
+                whatsAppListenerConnected = WhatsAppAutoReplyBus.isListenerConnected.value,
+                baileysStatus = WhatsAppAutoReplyBus.baileysStatus.value
             )
+        }
+        if (initialWaConfig.enabled &&
+            initialWaConfig.transportMode != WhatsAppTransportMode.AUTO_NATIVE &&
+            initialWaConfig.baileysBridgeUrl.isNotBlank()
+        ) {
+            runCatching { JarvisWhatsAppBridgeService.start(application) }
         }
         appendLog(
             LogSource.SYSTEM,
@@ -309,6 +330,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         observeSettings()
         observeProviderKeys()
         observeMemories()
+        observeChatHistory()
         observeAutomationHub()
         startHealthLoop()
         refreshNativeVoicesDelayed()
@@ -331,6 +353,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         viewModelScope.launch {
+            secretStore.gmailAddressFlow.collect { email ->
+                _uiState.update { it.copy(gmailAddress = email) }
+            }
+        }
+        viewModelScope.launch {
             WhatsAppAutoReplyBus.configFlow.collect { cfg ->
                 _uiState.update { it.copy(whatsAppConfig = cfg) }
             }
@@ -341,6 +368,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         viewModelScope.launch {
+            WhatsAppAutoReplyBus.baileysStatus.collect { st ->
+                _uiState.update { it.copy(baileysStatus = st) }
+            }
+        }
+        viewModelScope.launch {
             WhatsAppAutoReplyBus.discoveredGroups.collect { groups ->
                 _uiState.update { it.copy(whatsAppDiscoveredGroups = groups) }
             }
@@ -348,6 +380,30 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             WhatsAppAutoReplyBus.pendingReplies.collect { pending ->
                 _uiState.update { it.copy(whatsAppPendingReplies = pending) }
+            }
+        }
+        viewModelScope.launch {
+            WhatsAppAutoReplyBus.userAlerts.collect { alert ->
+                val who = if (alert.isGroup) "${alert.senderName} in ${alert.chatTitle}" else alert.chatTitle
+                val question = alert.questionForUser.ifBlank {
+                    "$who wrote: \"${alert.incomingText}\". What would you like me to reply?"
+                }
+                val draftHint = if (alert.draftReply.isNotBlank()) {
+                    "\nSuggested reply: \"${alert.draftReply}\""
+                } else {
+                    ""
+                }
+                val chatPrompt = "[WhatsApp · ${alert.category.badge}]\n$question$draftHint\n" +
+                    "(Type or say \"reply ...\" to send, or tap I'll Handle It above.)"
+                appendAssistantReply(chatPrompt, "whatsapp-alert", 0L)
+                _uiState.update { it.copy(statusBanner = "WhatsApp (${alert.category.badge}): $who needs your input") }
+                appendLog(LogSource.AUTOMATION, LogLevel.WARN, "WhatsApp paused [${alert.category.badge}] for $who — asking user")
+
+                val st = _uiState.value
+                if (st.settings.autoSpeakReplies && !st.isSpeaking && !st.isListening && !st.isBusy) {
+                    val spoken = "Sir, $who on WhatsApp needs your input. $question"
+                    speakReply(spoken)
+                }
             }
         }
         viewModelScope.launch {
@@ -503,6 +559,26 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             settingsRepo.memoriesFlow.collect { list ->
                 _uiState.update { it.copy(memories = list) }
             }
+        }
+    }
+
+    private fun observeChatHistory() {
+        viewModelScope.launch {
+            settingsRepo.chatHistoryFlow.collect { persisted ->
+                if (persisted.isNotEmpty() && !_uiState.value.isBusy) {
+                    val cur = _uiState.value.messages
+                    if (cur.isEmpty() || persisted.lastOrNull()?.id != cur.lastOrNull()?.id) {
+                        _uiState.update { it.copy(messages = persisted) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun persistChatHistoryAsync() {
+        val snapshot = _uiState.value.messages.filterNot { it.text == "Thinking…" }
+        viewModelScope.launch {
+            settingsRepo.saveChatHistory(snapshot)
         }
     }
 
@@ -1024,10 +1100,34 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val startMs = System.currentTimeMillis()
 
-            // 2. Standalone persistent /remember, /project, /memory & /rag (no Termux)
+            // 1b. Direct voice/chat response to a pending WhatsApp consent/context question
+            if (handlePendingWhatsAppCommandIfMatched(processed, fromVoice, startMs)) {
+                _uiState.update { it.copy(isBusy = false, presenceState = JarvisPresenceState.STANDBY) }
+                return@launch
+            }
+
+            // 2. Standalone persistent /remember, /project, /memory, natural "remember that..." & auto durable facts
             if (handleMemoryCommandIfMatched(processed, fromVoice)) {
                 _uiState.update { it.copy(isBusy = false, presenceState = JarvisPresenceState.STANDBY) }
                 return@launch
+            }
+            val passiveFacts = UserMemoryExtractor.extractDurableFacts(processed)
+            if (passiveFacts.isNotEmpty()) {
+                passiveFacts.forEach { fact -> settingsRepo.addMemory(fact.scope, fact.text) }
+                appendLog(LogSource.AUTOMATION, LogLevel.INFO, "Permanently remembered ${passiveFacts.size} user fact(s)")
+            }
+
+            // 2b. Smart outgoing WhatsApp commands ("WhatsApp Rahul saying...", "Send WhatsApp to Mom...")
+            when (val waOut = whatsAppOutgoing.tryHandleOutgoingCommand(processed, _uiState.value.memories)) {
+                is WhatsAppOutgoingResult.Handled -> {
+                    val latency = System.currentTimeMillis() - startMs
+                    _uiState.update { it.copy(isBusy = false, presenceState = JarvisPresenceState.STANDBY) }
+                    appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, waOut.logDetail)
+                    appendAssistantReply(waOut.reply, "whatsapp:send", latency)
+                    finishVoiceTurn(waOut.reply, fromVoice = fromVoice)
+                    return@launch
+                }
+                WhatsAppOutgoingResult.NotMatched -> Unit
             }
             if (processed.startsWith("/rag ", ignoreCase = true)) {
                 val query = processed.substringAfter("/rag ").trim()
@@ -1161,7 +1261,19 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 true
             }
 
-            else -> false
+            else -> {
+                val naturalFact = UserMemoryExtractor.extractExplicitNaturalRemember(input)
+                if (naturalFact != null) {
+                    settingsRepo.addMemory("personal", naturalFact)
+                    val reply = "Got it — I'll permanently remember that: $naturalFact"
+                    appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, "Natural remember -> $naturalFact")
+                    appendAssistantReply(reply, "memory", 2L)
+                    finishVoiceTurn(reply, fromVoice = fromVoice)
+                    true
+                } else {
+                    false
+                }
+            }
         }
     }
 
@@ -1332,7 +1444,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         )
         _uiState.update { it.copy(messages = it.messages + placeholder) }
 
-        val recentHistory = _uiState.value.messages.dropLast(1)
+        // Drop the "Thinking…" placeholder AND the current user turn (which is sent as `prompt`)
+        // so we never send two consecutive `role: "user"` messages to the LLM.
+        val recentHistory = _uiState.value.messages.dropLast(2)
         val memories = _uiState.value.memories
 
         // Step A: Try the user's configured AI provider directly on Android (from Engine Settings)
@@ -1414,10 +1528,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun updateStreamingBubble(streamId: String, partial: String) {
+        val visiblePartial = partial.replace(Regex("""\[REMEMBER\|[^\]]*]"""), "").trimEnd()
         _uiState.update { cur ->
             cur.copy(
                 messages = cur.messages.map { m ->
-                    if (m.id == streamId) m.copy(text = partial) else m
+                    if (m.id == streamId) m.copy(text = visiblePartial) else m
                 }
             )
         }
@@ -1431,6 +1546,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         startMs: Long,
         fromVoice: Boolean
     ) {
+        val cleaned = UserMemoryExtractor.parseAndStripAiMemoryTags(text)
+        if (cleaned.aiMemories.isNotEmpty()) {
+            viewModelScope.launch {
+                cleaned.aiMemories.forEach { mem ->
+                    settingsRepo.addMemory(mem.scope, mem.text)
+                }
+            }
+            appendLog(LogSource.AUTOMATION, LogLevel.INFO, "JARVIS permanently saved ${cleaned.aiMemories.size} fact(s) from chat")
+        }
+        val finalText = cleaned.visibleText
         val latency = System.currentTimeMillis() - startMs
         _uiState.update { cur ->
             cur.copy(
@@ -1439,15 +1564,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 health = if (usageSummary.isNotBlank()) cur.health.copy(tokenUsageText = usageSummary) else cur.health,
                 messages = cur.messages.map { m ->
                     if (m.id == streamId) {
-                        m.copy(text = text, transport = transport, latencyMs = latency)
+                        m.copy(text = finalText, transport = transport, latencyMs = latency)
                     } else {
                         m
                     }
                 }
             )
         }
-        appendLog(LogSource.AI, LogLevel.SUCCESS, "$transport replied (${latency}ms, ${text.length} chars)")
-        finishVoiceTurn(text, fromVoice = fromVoice)
+        persistChatHistoryAsync()
+        appendLog(LogSource.AI, LogLevel.SUCCESS, "$transport replied (${latency}ms, ${finalText.length} chars)")
+        finishVoiceTurn(finalText, fromVoice = fromVoice)
     }
 
     private fun failStreamMessage(streamId: String, errorText: String) {
@@ -1659,6 +1785,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearChatHistory() {
         _uiState.update { it.copy(messages = emptyList()) }
+        viewModelScope.launch { settingsRepo.clearChatHistory() }
         appendLog(LogSource.SYSTEM, LogLevel.INFO, "Cleared chat conversation.")
     }
 
@@ -1740,6 +1867,32 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, "Saved encrypted token for ${connector.displayName} connector.")
     }
 
+    fun saveGmailCredentials(email: String, appPasswordOrToken: String) {
+        val cleanEmail = email.trim()
+        val cleanSecret = appPasswordOrToken.trim()
+        val isOAuth = cleanSecret.startsWith("ya29.")
+        if (!isOAuth && !cleanEmail.contains("@")) {
+            _uiState.update { cur ->
+                cur.copy(
+                    connectorTestStatus = cur.connectorTestStatus + (
+                        AppConnectorId.GMAIL.key to "Please enter a valid Gmail address (e.g. you@gmail.com)."
+                    )
+                )
+            }
+            return
+        }
+        secretStore.saveGmailCredentials(cleanEmail, cleanSecret)
+        val label = if (cleanEmail.isNotBlank()) {
+            "Saved encrypted Gmail credentials ($cleanEmail) — ready for direct TLS IMAP/SMTP."
+        } else {
+            "Saved encrypted Gmail OAuth2 token."
+        }
+        _uiState.update { cur ->
+            cur.copy(connectorTestStatus = cur.connectorTestStatus + (AppConnectorId.GMAIL.key to label))
+        }
+        appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, label)
+    }
+
     fun disconnectConnector(connector: AppConnectorId) {
         secretStore.clearConnectorToken(connector.key)
         _uiState.update { cur ->
@@ -1781,11 +1934,103 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // -------------------------------------------------------------------------
-    // WhatsApp Auto-Reply Actions (DMs Only + Selected Groups Discussion)
+    // WhatsApp Auto-Reply Actions (On-Device Direct + Direct Baileys Bridge)
     // -------------------------------------------------------------------------
 
     fun updateWhatsAppConfig(transform: (WhatsAppAutoReplyConfig) -> WhatsAppAutoReplyConfig) {
-        WhatsAppAutoReplyBus.updateConfig(getApplication(), transform)
+        val app = getApplication<Application>()
+        WhatsAppAutoReplyBus.updateConfig(app, transform)
+        val cfg = WhatsAppAutoReplyBus.configFlow.value
+        if (cfg.transportMode == WhatsAppTransportMode.AUTO_NATIVE) {
+            JarvisWhatsAppBridgeService.stop(app)
+        } else if (cfg.enabled && cfg.baileysBridgeUrl.isNotBlank()) {
+            runCatching { JarvisWhatsAppBridgeService.start(app) }
+        }
+    }
+
+    fun saveBaileysBridgeConfig(url: String, authToken: String) {
+        val cleanUrl = url.trim().trimEnd('/')
+        WhatsAppAutoReplyBus.updateConfig(getApplication()) { cur ->
+            cur.copy(baileysBridgeUrl = cleanUrl)
+        }
+        if (authToken.isNotBlank()) {
+            secretStore.saveBaileysBridgeToken(authToken.trim())
+        }
+        appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, "Saved Baileys Bridge endpoint.")
+    }
+
+    fun startBaileysBridge() {
+        val app = getApplication<Application>()
+        val cfg = WhatsAppAutoReplyBus.configFlow.value
+        val validRes = runCatching { baileysClient.validateBridgeUrl(cfg.baileysBridgeUrl) }
+        validRes.onFailure { err ->
+            val msg = err.message ?: "Enter a valid Baileys Bridge URL."
+            WhatsAppAutoReplyBus.updateBaileysStatus { it.copy(statusMessage = msg) }
+            _uiState.update { it.copy(statusBanner = msg) }
+            return
+        }
+        if (cfg.transportMode == WhatsAppTransportMode.AUTO_NATIVE) {
+            WhatsAppAutoReplyBus.updateConfig(app) { it.copy(transportMode = WhatsAppTransportMode.BAILEYS_BRIDGE) }
+        }
+        runCatching {
+            JarvisWhatsAppBridgeService.start(app)
+            appendLog(LogSource.AUTOMATION, LogLevel.INFO, "Starting Direct Baileys Bridge background service…")
+        }.onFailure { err ->
+            val msg = err.message ?: "Could not start Baileys Bridge service."
+            WhatsAppAutoReplyBus.updateBaileysStatus { it.copy(statusMessage = msg) }
+            _uiState.update { it.copy(statusBanner = msg) }
+        }
+    }
+
+    fun stopBaileysBridge() {
+        JarvisWhatsAppBridgeService.stop(getApplication())
+        appendLog(LogSource.AUTOMATION, LogLevel.INFO, "Stopped Direct Baileys Bridge service.")
+    }
+
+    fun requestBaileysPairingCode(phoneNumber: String) {
+        val cfg = WhatsAppAutoReplyBus.configFlow.value
+        val token = secretStore.getBaileysBridgeToken()
+        viewModelScope.launch {
+            WhatsAppAutoReplyBus.updateBaileysStatus {
+                it.copy(statusMessage = "Requesting 8-digit WhatsApp pairing code…")
+            }
+            val res = baileysClient.requestPairingCode(cfg.baileysBridgeUrl, token, phoneNumber)
+            res.onSuccess { code ->
+                val msg = "Pairing code ready: $code — enter in WhatsApp → Linked Devices."
+                WhatsAppAutoReplyBus.updateBaileysStatus {
+                    it.copy(pairingCode = code, statusMessage = msg)
+                }
+                _uiState.update { it.copy(statusBanner = msg) }
+                appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, "Received Baileys 8-digit pairing code.")
+            }.onFailure { err ->
+                val msg = err.message ?: "Could not fetch pairing code from Baileys Bridge."
+                WhatsAppAutoReplyBus.updateBaileysStatus { it.copy(statusMessage = msg) }
+                _uiState.update { it.copy(statusBanner = msg) }
+                appendLog(LogSource.AUTOMATION, LogLevel.WARN, msg)
+            }
+        }
+    }
+
+    fun syncBaileysGroups() {
+        val cfg = WhatsAppAutoReplyBus.configFlow.value
+        val token = secretStore.getBaileysBridgeToken()
+        viewModelScope.launch {
+            val res = baileysClient.fetchGroups(cfg.baileysBridgeUrl, token)
+            res.onSuccess { groups ->
+                WhatsAppAutoReplyBus.recordDiscoveredGroups(groups.map { it.name })
+                val msg = if (groups.isEmpty()) {
+                    "Connected to Baileys Bridge, but no joined WhatsApp groups were returned yet."
+                } else {
+                    "Synced ${groups.size} WhatsApp groups from Baileys Bridge."
+                }
+                _uiState.update { it.copy(statusBanner = msg) }
+                appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, msg)
+            }.onFailure { err ->
+                val msg = err.message ?: "Failed to sync groups from Baileys Bridge."
+                _uiState.update { it.copy(statusBanner = msg) }
+                appendLog(LogSource.AUTOMATION, LogLevel.WARN, msg)
+            }
+        }
     }
 
     fun addSelectedWhatsAppGroup(groupName: String) {
@@ -1808,8 +2053,55 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         appendLog(LogSource.AUTOMATION, LogLevel.INFO, "Removed WhatsApp group from allowlist: $groupName")
     }
 
-    fun approveWhatsAppReply(pendingId: String) {
-        val res = WhatsAppAutoReplyBus.approvePendingReply(getApplication(), pendingId)
+    fun approveWhatsAppReply(pendingId: String, customReply: String? = null) {
+        val app = getApplication<Application>()
+        val pending = WhatsAppAutoReplyBus.pendingReplies.value.firstOrNull { it.id == pendingId }
+        val finalReply = customReply?.trim()?.takeIf { it.isNotBlank() } ?: pending?.draftReply?.trim().orEmpty()
+        if (pending != null && pending.baileysJid.isNotBlank()) {
+            if (finalReply.isBlank()) {
+                _uiState.update { it.copy(statusBanner = "Type what you want JARVIS to reply first.") }
+                return
+            }
+            val cfg = WhatsAppAutoReplyBus.configFlow.value
+            val token = secretStore.getBaileysBridgeToken()
+            viewModelScope.launch {
+                val res = baileysClient.sendMessage(cfg.baileysBridgeUrl, token, pending.baileysJid, finalReply)
+                res.onSuccess {
+                    WhatsAppAutoReplyBus.removePendingReply(pendingId)
+                    WhatsAppAutoReplyBus.mergeChatTurns(
+                        app,
+                        pending.chatKey.ifBlank { pending.baileysJid },
+                        listOf(
+                            WhatsAppContextTurn(
+                                sender = cfg.ownerName,
+                                text = finalReply,
+                                isOutgoing = true,
+                                timestampMs = System.currentTimeMillis()
+                            )
+                        )
+                    )
+                    WhatsAppAutoReplyBus.appendActivity(
+                        chatTitle = pending.chatTitle,
+                        senderName = pending.senderName,
+                        isGroup = pending.isGroup,
+                        incomingText = pending.incomingText,
+                        replyText = finalReply,
+                        status = if (pending.isGroup) "REPLIED_BAILEYS_GRP" else "REPLIED_BAILEYS_DM"
+                    )
+                    JarvisWhatsAppAlertNotifier.cancelAlert(app, pendingId)
+                    val msg = "Sent WhatsApp reply to ${pending.chatTitle}: \"$finalReply\""
+                    appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, msg)
+                    _uiState.update { it.copy(statusBanner = msg) }
+                }.onFailure { err ->
+                    val msg = err.message ?: "Could not send Baileys WhatsApp reply."
+                    appendLog(LogSource.AUTOMATION, LogLevel.WARN, msg)
+                    _uiState.update { it.copy(statusBanner = msg) }
+                }
+            }
+            return
+        }
+
+        val res = WhatsAppAutoReplyBus.approvePendingReply(app, pendingId, finalReply)
         res.onSuccess { msg ->
             appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, msg)
             _uiState.update { it.copy(statusBanner = msg) }
@@ -1821,8 +2113,86 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun dismissWhatsAppReply(pendingId: String) {
-        WhatsAppAutoReplyBus.dismissPendingReply(pendingId)
-        appendLog(LogSource.AUTOMATION, LogLevel.INFO, "Skipped pending WhatsApp reply.")
+        WhatsAppAutoReplyBus.dismissPendingReply(getApplication(), pendingId)
+        appendLog(LogSource.AUTOMATION, LogLevel.INFO, "Dismissed pending WhatsApp alert (owner handling manually).")
+    }
+
+    private fun handlePendingWhatsAppCommandIfMatched(
+        input: String,
+        fromVoice: Boolean,
+        startMs: Long
+    ): Boolean {
+        val pendingList = WhatsAppAutoReplyBus.pendingReplies.value
+        if (pendingList.isEmpty()) return false
+
+        val lower = input.trim().lowercase(Locale.US)
+        val latest = pendingList.first()
+
+        // 1. Dismiss / ignore pending WhatsApp prompt
+        if (Regex("""^(skip|ignore|dismiss|cancel)\s+(that|whatsapp|it|message|reply)?$|^i'?ll handle it$""").matches(lower)) {
+            dismissWhatsAppReply(latest.id)
+            val ack = "Understood, sir. I won't reply to ${latest.chatTitle} — you can handle it directly."
+            appendAssistantReply(ack, "whatsapp-alert", System.currentTimeMillis() - startMs)
+            finishVoiceTurn(ack, fromVoice = fromVoice)
+            return true
+        }
+
+        // 2. Approve existing suggested draft
+        if (Regex("""^(send|approve)\s+(that|the\s+)?(draft|reply|whatsapp|it)$""").matches(lower)) {
+            if (latest.draftReply.isBlank()) {
+                val ack = "I didn't assume a draft for ${latest.chatTitle}. Tell me what you'd like me to say, for example: \"reply yes, I'll be there\"."
+                appendAssistantReply(ack, "whatsapp-alert", System.currentTimeMillis() - startMs)
+                finishVoiceTurn(ack, fromVoice = fromVoice)
+                return true
+            }
+            approveWhatsAppReply(latest.id, latest.draftReply)
+            val ack = "Sending your reply to ${latest.chatTitle}: \"${latest.draftReply}\"."
+            appendAssistantReply(ack, "whatsapp-alert", System.currentTimeMillis() - startMs)
+            finishVoiceTurn(ack, fromVoice = fromVoice)
+            return true
+        }
+
+        // 3. Custom reply via voice or chat: "reply ...", "reply to Rahul ...", "tell him ...", "say ..."
+        val namedMatch = Regex(
+            """^(?:reply\s+to|respond\s+to|tell)\s+([a-zA-Z0-9 ._-]{2,32}?)\s*(?::|saying|that|,)\s*(.+)$""",
+            RegexOption.IGNORE_CASE
+        ).find(input.trim())
+        if (namedMatch != null) {
+            val targetName = namedMatch.groupValues[1].trim()
+            val messageBody = namedMatch.groupValues[2].trim()
+            val matchedPending = if (targetName.lowercase(Locale.US) in setOf("him", "her", "them", "back")) {
+                latest
+            } else {
+                pendingList.firstOrNull {
+                    it.chatTitle.contains(targetName, ignoreCase = true) ||
+                        it.senderName.contains(targetName, ignoreCase = true)
+                }
+            }
+            if (matchedPending != null && messageBody.isNotBlank()) {
+                approveWhatsAppReply(matchedPending.id, messageBody)
+                val ack = "Sent to ${matchedPending.chatTitle}: \"$messageBody\"."
+                appendAssistantReply(ack, "whatsapp-alert", System.currentTimeMillis() - startMs)
+                finishVoiceTurn(ack, fromVoice = fromVoice)
+                return true
+            }
+        }
+
+        val directMatch = Regex(
+            """^(?:reply|tell\s+(?:him|her|them)|say)\s*(?::|that|saying)?\s+(.+)$""",
+            RegexOption.IGNORE_CASE
+        ).find(input.trim())
+        if (directMatch != null) {
+            val messageBody = directMatch.groupValues[1].trim()
+            if (messageBody.isNotBlank()) {
+                approveWhatsAppReply(latest.id, messageBody)
+                val ack = "Sent to ${latest.chatTitle}: \"$messageBody\"."
+                appendAssistantReply(ack, "whatsapp-alert", System.currentTimeMillis() - startMs)
+                finishVoiceTurn(ack, fromVoice = fromVoice)
+                return true
+            }
+        }
+
+        return false
     }
 
     fun clearWhatsAppActivity() {
@@ -1887,6 +2257,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             latencyMs = latencyMs
         )
         _uiState.update { it.copy(messages = it.messages + msg) }
+        persistChatHistoryAsync()
     }
 
     private fun appendSystemNote(text: String) {

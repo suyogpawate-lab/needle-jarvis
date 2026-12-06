@@ -24,12 +24,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.AutoStories
+import androidx.compose.material.icons.outlined.CloudDone
+import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.NotificationsOff
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -39,6 +45,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.InputChipDefaults
 import androidx.compose.material3.MaterialTheme
@@ -64,6 +71,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.integrations.AppConnectorId
@@ -82,6 +91,7 @@ import com.example.viewmodel.JarvisUiState
 import com.example.whatsapp.PendingWhatsAppReply
 import com.example.whatsapp.WhatsAppAutoReplyConfig
 import com.example.whatsapp.WhatsAppMessageStyle
+import com.example.whatsapp.WhatsAppTransportMode
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -98,9 +108,14 @@ fun AutomateHubScreen(
     hasNotificationAccess: Boolean,
     onOpenNotificationAccessSettings: () -> Unit,
     onUpdateWhatsAppConfig: ((WhatsAppAutoReplyConfig) -> WhatsAppAutoReplyConfig) -> Unit,
+    onSaveBaileysConfig: (bridgeUrl: String, authToken: String) -> Unit,
+    onConnectBaileysBridge: () -> Unit,
+    onDisconnectBaileysBridge: () -> Unit,
+    onRequestBaileysPairingCode: (phoneNumber: String) -> Unit,
+    onSyncBaileysGroups: () -> Unit,
     onAddSelectedGroup: (String) -> Unit,
     onRemoveSelectedGroup: (String) -> Unit,
-    onApproveWhatsAppReply: (String) -> Unit,
+    onApproveWhatsAppReply: (pendingId: String, customReply: String?) -> Unit,
     onDismissWhatsAppReply: (String) -> Unit,
     onClearWhatsAppActivity: () -> Unit,
     onPickRagDocument: () -> Unit,
@@ -108,6 +123,7 @@ fun AutomateHubScreen(
     onDeleteRagDocument: (Long) -> Unit,
     onSearchRag: (String) -> Unit,
     onSaveConnectorToken: (AppConnectorId, String) -> Unit,
+    onSaveGmailCredentials: (email: String, appPasswordOrToken: String) -> Unit,
     onDisconnectConnector: (AppConnectorId) -> Unit,
     onTestConnector: (AppConnectorId) -> Unit,
     modifier: Modifier = Modifier
@@ -130,7 +146,7 @@ fun AutomateHubScreen(
             Spacer(modifier = Modifier.height(12.dp))
             AutomateHeader(
                 theme = theme,
-                waEnabled = uiState.whatsAppConfig.enabled && hasNotificationAccess,
+                waEnabled = uiState.whatsAppConfig.enabled && (hasNotificationAccess || uiState.baileysStatus.connected),
                 ragDocsCount = uiState.ragDocuments.size,
                 connectedCount = uiState.connectedConnectors.size
             )
@@ -199,6 +215,11 @@ fun AutomateHubScreen(
                                 hasNotificationAccess = hasNotificationAccess,
                                 onOpenNotificationAccessSettings = onOpenNotificationAccessSettings,
                                 onUpdateConfig = onUpdateWhatsAppConfig,
+                                onSaveBaileysConfig = onSaveBaileysConfig,
+                                onConnectBaileysBridge = onConnectBaileysBridge,
+                                onDisconnectBaileysBridge = onDisconnectBaileysBridge,
+                                onRequestBaileysPairingCode = onRequestBaileysPairingCode,
+                                onSyncBaileysGroups = onSyncBaileysGroups,
                                 onAddSelectedGroup = onAddSelectedGroup,
                                 onRemoveSelectedGroup = onRemoveSelectedGroup,
                                 onApproveReply = onApproveWhatsAppReply,
@@ -227,6 +248,7 @@ fun AutomateHubScreen(
                                 theme = theme,
                                 uiState = uiState,
                                 onSaveToken = onSaveConnectorToken,
+                                onSaveGmailCredentials = onSaveGmailCredentials,
                                 onDisconnect = onDisconnectConnector,
                                 onTestConnector = onTestConnector
                             )
@@ -300,83 +322,348 @@ private fun WhatsAppAutoReplySection(
     hasNotificationAccess: Boolean,
     onOpenNotificationAccessSettings: () -> Unit,
     onUpdateConfig: ((WhatsAppAutoReplyConfig) -> WhatsAppAutoReplyConfig) -> Unit,
+    onSaveBaileysConfig: (bridgeUrl: String, authToken: String) -> Unit,
+    onConnectBaileysBridge: () -> Unit,
+    onDisconnectBaileysBridge: () -> Unit,
+    onRequestBaileysPairingCode: (phoneNumber: String) -> Unit,
+    onSyncBaileysGroups: () -> Unit,
     onAddSelectedGroup: (String) -> Unit,
     onRemoveSelectedGroup: (String) -> Unit,
-    onApproveReply: (String) -> Unit,
+    onApproveReply: (pendingId: String, customReply: String?) -> Unit,
     onDismissReply: (String) -> Unit,
     onClearActivity: () -> Unit
 ) {
     val cfg = uiState.whatsAppConfig
+    val baileys = uiState.baileysStatus
     var groupInput by remember { mutableStateOf("") }
     var ownerNameInput by remember(cfg.ownerName) { mutableStateOf(cfg.ownerName) }
     var styleExamplesInput by remember(cfg.styleExamples) { mutableStateOf(cfg.styleExamples) }
+    var bridgeUrlInput by remember(cfg.baileysBridgeUrl) { mutableStateOf(cfg.baileysBridgeUrl) }
+    var bridgeTokenInput by remember { mutableStateOf("") }
+    var showBridgeToken by remember { mutableStateOf(false) }
+    var phonePairInput by remember { mutableStateOf("") }
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.US) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        // 1. Notification Access Card
+        // 0. Transport Mode Card (On-Device Direct / Direct Baileys Bridge / Dual — all Zero Termux)
         AutomateCard(theme = theme) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            Text(
+                text = "WhatsApp Transport Engine (Zero Termux)",
+                style = MaterialTheme.typography.titleSmall,
+                color = theme.accent
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = cfg.transportMode.summary,
+                style = MaterialTheme.typography.bodySmall,
+                color = InkSecondary
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(
-                        imageVector = if (hasNotificationAccess) Icons.Outlined.NotificationsActive else Icons.Outlined.NotificationsOff,
-                        contentDescription = null,
-                        tint = if (hasNotificationAccess) StatusOnline else StatusWarn
-                    )
-                    Column {
-                        Text(
-                            text = if (hasNotificationAccess) {
-                                if (uiState.whatsAppListenerConnected) "WhatsApp Bridge Active" else "Notification Access Granted"
-                            } else {
-                                "Notification Access Required"
-                            },
-                            style = MaterialTheme.typography.titleSmall,
-                            color = InkPrimary
-                        )
-                        Text(
-                            text = if (hasNotificationAccess) {
-                                "Native Android RemoteInput direct-reply for WhatsApp & WhatsApp Business — zero Termux or Baileys."
-                            } else {
-                                "Enable Notification Access for JARVIS so it can read incoming WhatsApp notifications and send direct replies."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = InkSecondary
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.width(8.dp))
-                OutlinedButton(
-                    onClick = onOpenNotificationAccessSettings,
-                    border = BorderStroke(1.dp, if (hasNotificationAccess) theme.edge else StatusWarn),
-                    modifier = Modifier.testTag("wa_notification_access_button")
-                ) {
-                    Text(
-                        text = if (hasNotificationAccess) "Settings" else "Grant",
-                        color = if (hasNotificationAccess) theme.accent else StatusWarn
+                WhatsAppTransportMode.entries.forEach { mode ->
+                    val selected = cfg.transportMode == mode
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onUpdateConfig { it.copy(transportMode = mode) } },
+                        label = { Text(mode.displayName) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = theme.accent,
+                            selectedLabelColor = theme.onAccent,
+                            containerColor = CarbonHighest,
+                            labelColor = InkSecondary
+                        ),
+                        modifier = Modifier.testTag("wa_transport_${mode.key}")
                     )
                 }
             }
         }
 
-        // 2. Routing & Master Toggles Card
+        // 1A. Direct Baileys Bridge Card (visible in BAILEYS_BRIDGE or DUAL mode)
+        if (cfg.transportMode != WhatsAppTransportMode.AUTO_NATIVE) {
+            AutomateCard(
+                theme = theme,
+                borderColor = if (baileys.connected) StatusOnline.copy(alpha = 0.65f) else theme.edge
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (baileys.connected) Icons.Outlined.CloudDone else Icons.Outlined.CloudOff,
+                            contentDescription = null,
+                            tint = if (baileys.connected) StatusOnline else StatusWarn
+                        )
+                        Column {
+                            Text(
+                                text = "Direct Baileys Bridge",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = InkPrimary
+                            )
+                            Text(
+                                text = baileys.statusMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (baileys.connected) StatusOnline else InkSecondary
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = when {
+                            baileys.connected -> StatusOnline.copy(alpha = 0.16f)
+                            baileys.serviceRunning -> StatusWarn.copy(alpha = 0.16f)
+                            else -> CarbonHighest
+                        }
+                    ) {
+                        Text(
+                            text = when {
+                                baileys.connected -> "LINKED"
+                                baileys.serviceRunning -> "CONNECTING"
+                                else -> "OFFLINE"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = when {
+                                baileys.connected -> StatusOnline
+                                baileys.serviceRunning -> StatusWarn
+                                else -> InkMuted
+                            },
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+
+                if (baileys.pairingCode.isNotBlank() && !baileys.connected) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = CarbonHighest,
+                        border = BorderStroke(1.dp, theme.accent)
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                            Text(
+                                text = "WhatsApp Linked Devices Pairing Code",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = InkSecondary
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = baileys.pairingCode,
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = theme.accent,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "Open WhatsApp → Settings → Linked Devices → Link a Device → Link with phone number instead.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = InkSecondary
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = bridgeUrlInput,
+                    onValueChange = { bridgeUrlInput = it },
+                    label = { Text("Baileys Bridge URL (Cloud / VPS / LAN)", color = InkSecondary) },
+                    placeholder = { Text("https://your-baileys-bridge.example.com", color = InkMuted) },
+                    singleLine = true,
+                    colors = automateTextFieldColors(theme),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("wa_baileys_url_input")
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = bridgeTokenInput,
+                    onValueChange = { bridgeTokenInput = it },
+                    label = { Text("Optional Bridge Auth Token (encrypted)", color = InkSecondary) },
+                    placeholder = { Text("Leave blank if bridge has no token", color = InkMuted) },
+                    singleLine = true,
+                    visualTransformation = if (showBridgeToken) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showBridgeToken = !showBridgeToken }) {
+                            Icon(
+                                imageVector = if (showBridgeToken) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                contentDescription = if (showBridgeToken) "Hide token" else "Show token",
+                                tint = InkSecondary
+                            )
+                        }
+                    },
+                    colors = automateTextFieldColors(theme),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("wa_baileys_token_input")
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            onSaveBaileysConfig(bridgeUrlInput, bridgeTokenInput)
+                            bridgeTokenInput = ""
+                            onConnectBaileysBridge()
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = theme.accent,
+                            contentColor = theme.onAccent
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("wa_baileys_connect_button")
+                    ) {
+                        Icon(Icons.Outlined.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (baileys.serviceRunning) "Reconnect" else "Save & Connect")
+                    }
+                    if (baileys.serviceRunning) {
+                        OutlinedButton(
+                            onClick = onDisconnectBaileysBridge,
+                            border = BorderStroke(1.dp, AlertCrimson.copy(alpha = 0.65f)),
+                            modifier = Modifier.testTag("wa_baileys_stop_button")
+                        ) {
+                            Text("Stop", color = AlertCrimson)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            if (bridgeUrlInput.isNotBlank()) {
+                                onSaveBaileysConfig(bridgeUrlInput, bridgeTokenInput)
+                                bridgeTokenInput = ""
+                            }
+                            onSyncBaileysGroups()
+                        },
+                        border = BorderStroke(1.dp, theme.edge),
+                        modifier = Modifier.testTag("wa_baileys_sync_groups_button")
+                    ) {
+                        Icon(Icons.Outlined.Refresh, contentDescription = "Sync Groups", tint = theme.accent, modifier = Modifier.size(16.dp))
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = theme.edge.copy(alpha = 0.5f))
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Pair WhatsApp without QR (8-Digit Code)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = InkPrimary
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = phonePairInput,
+                        onValueChange = { phonePairInput = it },
+                        placeholder = { Text("Phone with country code (e.g. 919876543210)", color = InkMuted) },
+                        singleLine = true,
+                        colors = automateTextFieldColors(theme),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("wa_baileys_phone_input")
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            if (bridgeUrlInput.isNotBlank()) {
+                                onSaveBaileysConfig(bridgeUrlInput, bridgeTokenInput)
+                                bridgeTokenInput = ""
+                            }
+                            onRequestBaileysPairingCode(phonePairInput)
+                        },
+                        border = BorderStroke(1.dp, theme.accent),
+                        modifier = Modifier.testTag("wa_baileys_pair_button")
+                    ) {
+                        Text("Get Code", color = theme.accent)
+                    }
+                }
+            }
+        }
+
+        // 1B. On-Device Notification Access Card (visible in AUTO_NATIVE or DUAL mode)
+        if (cfg.transportMode != WhatsAppTransportMode.BAILEYS_BRIDGE) {
+            AutomateCard(theme = theme) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (hasNotificationAccess) Icons.Outlined.NotificationsActive else Icons.Outlined.NotificationsOff,
+                            contentDescription = null,
+                            tint = if (hasNotificationAccess) StatusOnline else StatusWarn
+                        )
+                        Column {
+                            Text(
+                                text = if (hasNotificationAccess) {
+                                    if (uiState.whatsAppListenerConnected) "On-Device Direct-Reply Active" else "Notification Access Granted"
+                                } else {
+                                    "Notification Access Required"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                color = InkPrimary
+                            )
+                            Text(
+                                text = if (hasNotificationAccess) {
+                                    "Automatic Android RemoteInput + WearableExtender replies for WhatsApp & WhatsApp Business (zero server, zero Termux)."
+                                } else {
+                                    "Grant Notification Access to JARVIS so incoming WhatsApp messages get automatic instant replies without opening WhatsApp."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = InkSecondary
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = onOpenNotificationAccessSettings,
+                        border = BorderStroke(1.dp, if (hasNotificationAccess) theme.edge else StatusWarn),
+                        modifier = Modifier.testTag("wa_notification_access_button")
+                    ) {
+                        Text(
+                            text = if (hasNotificationAccess) "Settings" else "Grant",
+                            color = if (hasNotificationAccess) theme.accent else StatusWarn
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. Routing & Master Toggles Card (Smart Automatic + Consent & Context Protection)
         AutomateCard(theme = theme) {
             Text(
-                text = "Auto-Reply Routing",
+                text = "Smart Automatic Reply Routing",
                 style = MaterialTheme.typography.titleSmall,
                 color = theme.accent
+            )
+            Text(
+                text = "Routine chats reply automatically; messages needing your consent, missing context, or you personally always alert and ask you first.",
+                style = MaterialTheme.typography.bodySmall,
+                color = InkSecondary
             )
             Spacer(modifier = Modifier.height(8.dp))
 
             AutomateToggleRow(
                 title = "Enable WhatsApp Auto-Reply",
-                subtitle = "Master switch for native WhatsApp & WhatsApp Business replies (cap: ${cfg.hourlyReplyCap}/hr)",
+                subtitle = "Master switch for hands-free automatic WhatsApp replies (cap: ${cfg.hourlyReplyCap}/hr)",
                 checked = cfg.enabled,
                 accent = theme.accent,
                 onAccent = theme.onAccent,
@@ -388,8 +675,8 @@ private fun WhatsAppAutoReplySection(
             HorizontalDivider(color = theme.edge.copy(alpha = 0.55f), modifier = Modifier.padding(vertical = 8.dp))
 
             AutomateToggleRow(
-                title = "DMs Only Auto-Reply",
-                subtitle = "Automatically reply to 1-on-1 direct messages; skips sensitive requests for your review",
+                title = "DMs Automatic Auto-Reply",
+                subtitle = "Auto-reply to routine 1-on-1 direct messages when JARVIS has full context",
                 checked = cfg.dmAutoReplyEnabled,
                 accent = theme.accent,
                 onAccent = theme.onAccent,
@@ -401,8 +688,8 @@ private fun WhatsAppAutoReplySection(
             HorizontalDivider(color = theme.edge.copy(alpha = 0.55f), modifier = Modifier.padding(vertical = 8.dp))
 
             AutomateToggleRow(
-                title = "Selected Groups Discussion",
-                subtitle = "Join discussions ONLY in allowlisted groups below; all other groups are strictly ignored",
+                title = "Selected Groups Automatic Discussion",
+                subtitle = "Automatically participate ONLY in allowlisted groups below; all other groups are ignored",
                 checked = cfg.selectedGroupsEnabled,
                 accent = theme.accent,
                 onAccent = theme.onAccent,
@@ -414,8 +701,34 @@ private fun WhatsAppAutoReplySection(
             HorizontalDivider(color = theme.edge.copy(alpha = 0.55f), modifier = Modifier.padding(vertical = 8.dp))
 
             AutomateToggleRow(
+                title = "Ask Me on Consent, Missing Context & Personal Need",
+                subtitle = "Recommended (ON). JARVIS alerts you and asks what to reply instead of guessing or making commitments without your approval",
+                checked = cfg.askUserOnConsentAndNeed,
+                accent = theme.accent,
+                onAccent = theme.onAccent,
+                testTag = "wa_consent_context_toggle",
+                onCheckedChange = { askOn ->
+                    onUpdateConfig { it.copy(askUserOnConsentAndNeed = askOn) }
+                }
+            )
+            HorizontalDivider(color = theme.edge.copy(alpha = 0.55f), modifier = Modifier.padding(vertical = 8.dp))
+
+            AutomateToggleRow(
+                title = "Hold Sensitive / OTP / Money Messages",
+                subtitle = "Never auto-reply to bank, UPI, OTP, password, or credential requests without your approval",
+                checked = cfg.requireSensitiveReview,
+                accent = theme.accent,
+                onAccent = theme.onAccent,
+                testTag = "wa_sensitive_review_toggle",
+                onCheckedChange = { reviewOn ->
+                    onUpdateConfig { it.copy(requireSensitiveReview = reviewOn) }
+                }
+            )
+            HorizontalDivider(color = theme.edge.copy(alpha = 0.55f), modifier = Modifier.padding(vertical = 8.dp))
+
+            AutomateToggleRow(
                 title = "Confirm Group Replies Before Sending",
-                subtitle = "Queue selected-group drafts for 1-tap owner approval instead of sending immediately",
+                subtitle = "Optional guard (OFF by default). Turn on to review every selected-group draft before sending",
                 checked = cfg.confirmGroupBeforeSend,
                 accent = theme.accent,
                 onAccent = theme.onAccent,
@@ -427,8 +740,8 @@ private fun WhatsAppAutoReplySection(
             HorizontalDivider(color = theme.edge.copy(alpha = 0.55f), modifier = Modifier.padding(vertical = 8.dp))
 
             AutomateToggleRow(
-                title = "Ground Replies with Local RAG",
-                subtitle = "Search your on-device documents & notes to answer WhatsApp questions accurately",
+                title = "Ground Replies with Local RAG & Memories",
+                subtitle = "Automatically search your on-device documents, notes, and JARVIS memories for accurate context",
                 checked = cfg.useLocalRag,
                 accent = theme.accent,
                 onAccent = theme.onAccent,
@@ -551,7 +864,7 @@ private fun WhatsAppAutoReplySection(
             }
         }
 
-        // 4. Pending Owner Approvals Queue (Sensitive DMs or Group Confirmations)
+        // 4. WhatsApp Messages Waiting for Your Consent / Context / Reply
         if (uiState.whatsAppPendingReplies.isNotEmpty()) {
             AutomateCard(theme = theme, borderColor = StatusWarn) {
                 Row(
@@ -560,7 +873,7 @@ private fun WhatsAppAutoReplySection(
                 ) {
                     Icon(Icons.Outlined.Shield, contentDescription = null, tint = StatusWarn)
                     Text(
-                        text = "Owner Review Queue (${uiState.whatsAppPendingReplies.size})",
+                        text = "Needs Your Input (${uiState.whatsAppPendingReplies.size})",
                         style = MaterialTheme.typography.titleSmall,
                         color = StatusWarn
                     )
@@ -571,7 +884,7 @@ private fun WhatsAppAutoReplySection(
                         PendingWhatsAppCard(
                             theme = theme,
                             item = pending,
-                            onApprove = { onApproveReply(pending.id) },
+                            onSendReply = { custom -> onApproveReply(pending.id, custom) },
                             onDismiss = { onDismissReply(pending.id) }
                         )
                     }
@@ -739,44 +1052,102 @@ private fun WhatsAppAutoReplySection(
 }
 
 @Composable
-private fun PendingWhatsAppCard(
+internal fun PendingWhatsAppCard(
     theme: JarvisThemeId,
     item: PendingWhatsAppReply,
-    onApprove: () -> Unit,
+    onSendReply: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    var replyDraft by remember(item.id, item.draftReply) { mutableStateOf(item.draftReply) }
+    val badgeColor = when (item.category) {
+        com.example.whatsapp.WhatsAppReviewCategory.SENSITIVE -> AlertCrimson
+        com.example.whatsapp.WhatsAppReviewCategory.USER_REQUIRED -> StatusWarn
+        com.example.whatsapp.WhatsAppReviewCategory.CONSENT_NEEDED -> StatusWarn
+        com.example.whatsapp.WhatsAppReviewCategory.MISSING_CONTEXT -> theme.accent
+        com.example.whatsapp.WhatsAppReviewCategory.GROUP_CONFIRM -> theme.accent
+    }
+
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = CarbonHighest,
-        border = BorderStroke(1.dp, StatusWarn.copy(alpha = 0.6f))
+        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.65f))
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
-            Text(
-                text = if (item.isGroup) "${item.chatTitle} · ${item.senderName}" else item.chatTitle,
-                style = MaterialTheme.typography.labelLarge,
-                color = InkPrimary
-            )
-            Text(
-                text = item.reason,
-                style = MaterialTheme.typography.labelSmall,
-                color = StatusWarn
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "Incoming: ${item.incomingText}",
-                style = MaterialTheme.typography.bodySmall,
-                color = InkSecondary
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (item.isGroup) "${item.chatTitle} · ${item.senderName}" else item.chatTitle,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = InkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = badgeColor.copy(alpha = 0.16f)
+                ) {
+                    Text(
+                        text = item.category.badge,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = badgeColor,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Draft: ${item.draftReply}",
-                style = MaterialTheme.typography.bodyMedium,
+                text = item.questionForUser.ifBlank { item.reason },
+                style = MaterialTheme.typography.bodySmall,
                 color = theme.replyText
             )
+
+            if (item.contextPreview.isNotBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = CarbonElevated
+                ) {
+                    Text(
+                        text = "Prior context:\n${item.contextPreview}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = InkMuted,
+                        modifier = Modifier.fillMaxWidth().padding(8.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "${item.senderName}: \"${item.incomingText}\"",
+                style = MaterialTheme.typography.bodySmall,
+                color = InkPrimary
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(
+                value = replyDraft,
+                onValueChange = { replyDraft = it },
+                label = { Text("What should JARVIS reply?", color = InkSecondary) },
+                placeholder = { Text("Type your reply or edit JARVIS's suggestion…", color = InkMuted) },
+                minLines = 1,
+                maxLines = 3,
+                colors = automateTextFieldColors(theme),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("wa_reply_input_${item.id}")
+            )
+
             Spacer(modifier = Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
-                    onClick = onApprove,
+                    onClick = { onSendReply(replyDraft.trim()) },
+                    enabled = replyDraft.isNotBlank(),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = StatusOnline,
                         contentColor = ObsidianBg
@@ -785,14 +1156,14 @@ private fun PendingWhatsAppCard(
                 ) {
                     Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Approve & Send")
+                    Text("Send Reply")
                 }
                 OutlinedButton(
                     onClick = onDismiss,
                     border = BorderStroke(1.dp, theme.edge),
                     modifier = Modifier.testTag("wa_skip_${item.id}")
                 ) {
-                    Text("Skip", color = InkSecondary)
+                    Text("I'll Handle It", color = InkSecondary)
                 }
             }
         }

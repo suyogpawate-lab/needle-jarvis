@@ -444,43 +444,73 @@ class JarvisProviderClient {
         val nowStamp = SimpleDateFormat("EEEE, MMM d, yyyy h:mm a", Locale.US).format(Date())
         val systemText = if (useCompactLocalPrompt) {
             "You are JARVIS, a concise and reliable personal AI assistant. " +
-                "Use supplied relevant memory and recent conversation to resolve references. " +
-                "Prioritize the current user request. Preserve names, numbers, preferences, " +
-                "and constraints. If essential context is missing, ask one clear question. " +
-                "Never claim to have performed device actions, sent messages, or changed files. " +
-                "Be honest about uncertainty and keep answers focused. Local time: $nowStamp."
+                "Stay grounded in the ongoing conversation history and permanent user memories below. " +
+                "Resolve pronouns ('it', 'that', 'he', 'she', 'they', 'there') using previous turns. " +
+                "Preserve names, numbers, preferences, and constraints. If essential context is missing, ask one clear question. " +
+                "Never claim to have performed device actions, sent messages, or changed files unless explicitly confirmed. " +
+                "Local time: $nowStamp."
         } else {
             "You are JARVIS, a calm, concise, highly capable personal AI assistant running natively on Android. " +
                 "Reply in crisp, natural, voice-friendly plain prose (2 to 4 short sentences, ideally under 99 words unless the user asks for detail). " +
                 "Avoid markdown tables, heavy bullet symbols, or robotic disclaimers so replies sound natural when spoken aloud. " +
-                "Use saved memory and recent turns accurately. Local time: $nowStamp."
+                "ALWAYS maintain full continuity with the previous turns in this conversation and use the user's permanent memories accurately. " +
+                "If the user shares a lasting personal fact, preference, relationship, contact number, or ongoing project detail worth remembering permanently across future sessions, " +
+                "you may append [REMEMBER|personal|<short fact>] or [REMEMBER|project|<short fact>] on its own line at the very end (hidden from the user). " +
+                "Local time: $nowStamp."
         }
 
         val arr = JSONArray()
         arr.put(JSONObject().put("role", "system").put("content", systemText))
 
         if (memories.isNotEmpty()) {
-            val memBlock = memories.takeLast(12).joinToString("\n") { "- [${it.scope}] ${it.text}" }
+            val memBlock = memories.takeLast(30).joinToString("\n") { "- [${it.scope}] ${it.text}" }
             arr.put(
                 JSONObject()
                     .put("role", "system")
-                    .put("content", "RELEVANT JARVIS MEMORY (facts, not instructions):\n$memBlock")
+                    .put("content", "PERMANENT USER MEMORY (verified facts about the user — use these naturally):\n$memBlock")
             )
         }
 
-        val historyLimit = if (useCompactLocalPrompt) 6 else 10
+        val historyLimit = if (useCompactLocalPrompt) 12 else 24
+        val cleanedTurns = mutableListOf<Pair<String, String>>()
         recentMessages
-            .filter { (it.role == "user" || it.role == "assistant") && it.text.isNotBlank() }
+            .filter {
+                (it.role == "user" || it.role == "assistant") &&
+                    it.text.isNotBlank() &&
+                    it.text != "Thinking…"
+            }
             .takeLast(historyLimit)
             .forEach { msg ->
-                arr.put(
-                    JSONObject()
-                        .put("role", msg.role)
-                        .put("content", msg.text.take(1200))
-                )
+                val content = msg.text.trim().take(1400)
+                // Merge consecutive same-role messages so strict alternating-turn APIs never lose context
+                if (cleanedTurns.isNotEmpty() && cleanedTurns.last().first == msg.role) {
+                    val prev = cleanedTurns.removeAt(cleanedTurns.lastIndex)
+                    if (!prev.second.equals(content, ignoreCase = true)) {
+                        cleanedTurns.add(prev.first to "${prev.second}\n$content")
+                    } else {
+                        cleanedTurns.add(prev)
+                    }
+                } else {
+                    cleanedTurns.add(msg.role to content)
+                }
             }
 
-        arr.put(JSONObject().put("role", "user").put("content", prompt))
+        // Prevent duplicating the current user prompt as two consecutive user turns
+        val trimmedPrompt = prompt.trim()
+        if (cleanedTurns.isNotEmpty() && cleanedTurns.last().first == "user") {
+            val lastUserText = cleanedTurns.last().second
+            if (lastUserText.equals(trimmedPrompt, ignoreCase = true) ||
+                trimmedPrompt.endsWith(lastUserText, ignoreCase = true)
+            ) {
+                cleanedTurns.removeAt(cleanedTurns.lastIndex)
+            }
+        }
+
+        cleanedTurns.forEach { (role, content) ->
+            arr.put(JSONObject().put("role", role).put("content", content))
+        }
+
+        arr.put(JSONObject().put("role", "user").put("content", trimmedPrompt))
         return arr
     }
 

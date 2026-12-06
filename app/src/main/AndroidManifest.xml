@@ -92,6 +92,19 @@
             </intent-filter>
         </service>
 
+        <service
+            android:name=".whatsapp.JarvisWhatsAppBridgeService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Persistent direct Baileys WhatsApp bridge connection for automatic DM and allowlisted group replies" />
+        </service>
+
+        <receiver
+            android:name=".whatsapp.JarvisWhatsAppAlertReceiver"
+            android:exported="false" />
+
         <!-- Global Device Assistant Overlay Activity (Power/Home long-press, corner swipe, headset button) -->
         <activity
             android:name=".assistant.JarvisAssistantActivity"

@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.model.ChatMessage
 import com.example.model.JarvisAiProvider
 import com.example.model.JarvisSettings
 import com.example.model.JarvisThemeId
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 private val Context.jarvisDataStore: DataStore<Preferences> by preferencesDataStore(name = "jarvis_settings")
 
@@ -56,6 +58,7 @@ class JarvisSettingsRepository(private val context: Context) {
         val AUTO_TAIL = booleanPreferencesKey("auto_tail_logs")
         val FALLBACK_TTS = booleanPreferencesKey("fallback_android_tts")
         val MEMORIES_JSON = stringPreferencesKey("memories_json")
+        val CHAT_HISTORY_JSON = stringPreferencesKey("chat_history_json")
     }
 
     val settingsFlow: Flow<JarvisSettings> = context.jarvisDataStore.data.map { prefs ->
@@ -96,6 +99,10 @@ class JarvisSettingsRepository(private val context: Context) {
 
     val memoriesFlow: Flow<List<MemoryFact>> = context.jarvisDataStore.data.map { prefs ->
         parseMemories(prefs[Keys.MEMORIES_JSON])
+    }
+
+    val chatHistoryFlow: Flow<List<ChatMessage>> = context.jarvisDataStore.data.map { prefs ->
+        parseChatHistory(prefs[Keys.CHAT_HISTORY_JSON])
     }
 
     suspend fun updateAiProvider(provider: JarvisAiProvider) {
@@ -199,20 +206,40 @@ class JarvisSettingsRepository(private val context: Context) {
         }
     }
 
+    suspend fun saveChatHistory(messages: List<ChatMessage>) {
+        val persistable = messages
+            .filter { (it.role == "user" || it.role == "assistant") && it.text.isNotBlank() && it.text != "Thinking…" }
+            .takeLast(40)
+        context.jarvisDataStore.edit { prefs ->
+            prefs[Keys.CHAT_HISTORY_JSON] = encodeChatHistory(persistable)
+        }
+    }
+
+    suspend fun clearChatHistory() {
+        context.jarvisDataStore.edit { prefs ->
+            prefs.remove(Keys.CHAT_HISTORY_JSON)
+        }
+    }
+
     suspend fun addMemory(scope: String, text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
         context.jarvisDataStore.edit { prefs ->
             val current = parseMemories(prefs[Keys.MEMORIES_JSON]).toMutableList()
+            val normalized = clean.lowercase(Locale.US)
+            val alreadyExists = current.any {
+                it.text.trim().lowercase(Locale.US) == normalized
+            }
+            if (alreadyExists) return@edit
             current.add(
                 MemoryFact(
-                    id = "mem_${System.currentTimeMillis()}",
+                    id = "mem_${System.currentTimeMillis()}_${current.size}",
                     scope = scope,
                     text = clean,
                     createdAtMs = System.currentTimeMillis()
                 )
             )
-            prefs[Keys.MEMORIES_JSON] = encodeMemories(current.takeLast(80))
+            prefs[Keys.MEMORIES_JSON] = encodeMemories(current.takeLast(120))
         }
     }
 
@@ -225,6 +252,48 @@ class JarvisSettingsRepository(private val context: Context) {
             }
             prefs[Keys.MEMORIES_JSON] = encodeMemories(remaining)
         }
+    }
+
+    private fun parseChatHistory(raw: String?): List<ChatMessage> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val role = o.optString("role", "")
+                    val text = o.optString("text", "")
+                    if ((role == "user" || role == "assistant") && text.isNotBlank()) {
+                        add(
+                            ChatMessage(
+                                id = o.optString("id", "c_$i"),
+                                role = role,
+                                text = text,
+                                timestampMs = o.optLong("ts", 0L),
+                                transport = o.optString("transport", ""),
+                                latencyMs = o.optLong("latencyMs", 0L)
+                            )
+                        )
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun encodeChatHistory(list: List<ChatMessage>): String {
+        val arr = JSONArray()
+        list.forEach { m ->
+            arr.put(
+                JSONObject()
+                    .put("id", m.id)
+                    .put("role", m.role)
+                    .put("text", m.text.take(2000))
+                    .put("ts", m.timestampMs)
+                    .put("transport", m.transport)
+                    .put("latencyMs", m.latencyMs)
+            )
+        }
+        return arr.toString()
     }
 
     private fun parseMemories(raw: String?): List<MemoryFact> {

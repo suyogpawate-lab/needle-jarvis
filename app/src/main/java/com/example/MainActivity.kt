@@ -220,6 +220,8 @@ private fun JarvisApp(viewModel: JarvisViewModel = viewModel()) {
                         onSendCommand = { viewModel.sendCommand(it, fromVoice = false) },
                         onSpeakMessage = viewModel::speakReply,
                         onDecideApproval = viewModel::decideApproval,
+                        onSendWhatsAppReply = viewModel::approveWhatsAppReply,
+                        onDismissWhatsAppReply = viewModel::dismissWhatsAppReply,
                         onCancelScheduled = viewModel::cancelScheduledTask,
                         onRefreshHealth = { viewModel.refreshHealth(silent = false) },
                         onClearChat = viewModel::clearChatHistory,
@@ -235,6 +237,11 @@ private fun JarvisApp(viewModel: JarvisViewModel = viewModel()) {
                             context.startActivity(WhatsAppAutoReplyBus.buildNotificationListenerSettingsIntent())
                         },
                         onUpdateWhatsAppConfig = viewModel::updateWhatsAppConfig,
+                        onSaveBaileysConfig = viewModel::saveBaileysBridgeConfig,
+                        onConnectBaileysBridge = viewModel::startBaileysBridge,
+                        onDisconnectBaileysBridge = viewModel::stopBaileysBridge,
+                        onRequestBaileysPairingCode = viewModel::requestBaileysPairingCode,
+                        onSyncBaileysGroups = viewModel::syncBaileysGroups,
                         onAddSelectedGroup = viewModel::addSelectedWhatsAppGroup,
                         onRemoveSelectedGroup = viewModel::removeSelectedWhatsAppGroup,
                         onApproveWhatsAppReply = viewModel::approveWhatsAppReply,
@@ -254,6 +261,7 @@ private fun JarvisApp(viewModel: JarvisViewModel = viewModel()) {
                         onDeleteRagDocument = viewModel::deleteRagDocument,
                         onSearchRag = viewModel::searchRag,
                         onSaveConnectorToken = viewModel::saveConnectorToken,
+                        onSaveGmailCredentials = viewModel::saveGmailCredentials,
                         onDisconnectConnector = viewModel::disconnectConnector,
                         onTestConnector = viewModel::testConnector,
                         modifier = contentModifier

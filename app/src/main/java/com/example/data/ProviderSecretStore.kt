@@ -90,6 +90,32 @@ class ProviderSecretStore(context: Context) {
     private val _connectedConnectors = MutableStateFlow(loadConnectedConnectorIds())
     val connectedConnectorsFlow: StateFlow<Set<String>> = _connectedConnectors.asStateFlow()
 
+    private val _gmailAddress = MutableStateFlow(readDecrypted(KEY_GMAIL_ADDRESS))
+    val gmailAddressFlow: StateFlow<String> = _gmailAddress.asStateFlow()
+
+    fun getGmailAddress(): String = _gmailAddress.value
+
+    fun saveGmailCredentials(email: String, appPasswordOrToken: String) {
+        val cleanEmail = email.trim()
+        val cleanSecret = appPasswordOrToken.trim()
+        val editor = prefs.edit()
+        writeEncrypted(editor, KEY_GMAIL_ADDRESS, cleanEmail)
+        if (cleanSecret.isNotEmpty()) {
+            writeEncrypted(editor, connectorPrefKey("google"), cleanSecret)
+        }
+        editor.apply()
+        _gmailAddress.value = cleanEmail
+        _connectedConnectors.value = loadConnectedConnectorIds()
+    }
+
+    fun getBaileysBridgeToken(): String = readDecrypted(KEY_BAILEYS_TOKEN)
+
+    fun saveBaileysBridgeToken(token: String) {
+        val editor = prefs.edit()
+        writeEncrypted(editor, KEY_BAILEYS_TOKEN, token.trim())
+        editor.apply()
+    }
+
     fun getConnectorToken(connectorKey: String): String =
         readDecrypted(connectorPrefKey(connectorKey))
 
@@ -102,7 +128,12 @@ class ProviderSecretStore(context: Context) {
     }
 
     fun clearConnectorToken(connectorKey: String) {
-        prefs.edit().remove(connectorPrefKey(connectorKey)).apply()
+        val editor = prefs.edit().remove(connectorPrefKey(connectorKey))
+        if (connectorKey.equals("google", ignoreCase = true)) {
+            editor.remove(KEY_GMAIL_ADDRESS)
+            _gmailAddress.value = ""
+        }
+        editor.apply()
         _connectedConnectors.value = loadConnectedConnectorIds()
     }
 
@@ -114,7 +145,15 @@ class ProviderSecretStore(context: Context) {
             .filter { it.startsWith(CONNECTOR_PREFIX) }
             .mapNotNull { prefKey ->
                 val id = prefKey.removePrefix(CONNECTOR_PREFIX)
-                if (readDecrypted(prefKey).isNotBlank()) id else null
+                val secretPresent = readDecrypted(prefKey).isNotBlank()
+                if (!secretPresent) return@mapNotNull null
+                if (id == "google") {
+                    val token = readDecrypted(prefKey)
+                    val isOAuthBearer = token.startsWith("ya29.")
+                    if (isOAuthBearer || readDecrypted(KEY_GMAIL_ADDRESS).contains("@")) id else null
+                } else {
+                    id
+                }
             }
             .toSet()
 
@@ -193,6 +232,8 @@ class ProviderSecretStore(context: Context) {
         const val KEY_LOCAL = "enc_local_key"
         const val KEY_OMNIROUTE = "enc_omniroute_key"
         const val KEY_CUSTOM = "enc_custom_key"
+        const val KEY_GMAIL_ADDRESS = "enc_gmail_address"
+        const val KEY_BAILEYS_TOKEN = "enc_baileys_bridge_token"
         private const val CONNECTOR_PREFIX = "enc_connector_"
     }
 }

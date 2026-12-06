@@ -161,18 +161,7 @@ class AndroidAutomationExecutor(private val context: Context) {
             return launchIntent(intent, "Prepared SMS to $number.", "ACTION_SENDTO smsto:$number")
         }
 
-        // 10. WhatsApp message intent
-        val waMatch = Regex("""^whatsapp\s+([+\d]{6,15})\s+(.+)$""", RegexOption.IGNORE_CASE).find(text)
-        if (waMatch != null) {
-            val digits = waMatch.groupValues[1].filter(Char::isDigit)
-            val body = waMatch.groupValues[2].trim()
-            val url = "https://wa.me/$digits?text=${Uri.encode(body)}"
-            return launchIntent(
-                Intent(Intent.ACTION_VIEW, Uri.parse(url)),
-                "Opening WhatsApp message draft for $digits.",
-                "ACTION_VIEW $url"
-            )
-        }
+        // 10. WhatsApp commands are routed to WhatsAppOutgoingDispatcher (supports contact names, Baileys Bridge, RemoteInput, and wa.me).
 
         // 11. Maps Navigation
         val navMatch = Regex("""^(?:navigate\s+to|directions\s+to|maps\s+to)\s+(.+)$""", RegexOption.IGNORE_CASE).find(text)

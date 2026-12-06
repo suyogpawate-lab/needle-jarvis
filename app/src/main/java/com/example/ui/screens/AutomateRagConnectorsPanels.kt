@@ -361,6 +361,7 @@ internal fun AppConnectorsSection(
     theme: JarvisThemeId,
     uiState: JarvisUiState,
     onSaveToken: (AppConnectorId, String) -> Unit,
+    onSaveGmailCredentials: (email: String, appPasswordOrToken: String) -> Unit,
     onDisconnect: (AppConnectorId) -> Unit,
     onTestConnector: (AppConnectorId) -> Unit
 ) {
@@ -380,13 +381,13 @@ internal fun AppConnectorsSection(
             }
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "Tokens are encrypted on-device with AndroidKeyStore AES-256-GCM, requests enforce strict HTTPS host-pinning with redirects blocked, and zero credentials are bundled.",
+                text = "Credentials are encrypted on-device with AndroidKeyStore AES-256-GCM. Gmail runs direct TLS IMAP/SMTP on Android (zero Termux), and REST connectors enforce strict HTTPS host-pinning.",
                 style = MaterialTheme.typography.bodySmall,
                 color = InkSecondary
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "Voice / Chat triggers: \"Check my Gmail\", \"GitHub notifications\", \"My GitHub repos\", \"Check Reddit hot feed\", \"My YouTube subscriptions\", \"Meta pages\", \"My LinkedIn profile\".",
+                text = "Automatic Voice / Chat triggers: \"Check my Gmail\", \"Send email to name@gmail.com subject Update body Ready\", \"GitHub notifications\", \"My GitHub repos\", \"Check Reddit hot feed\", \"My YouTube subscriptions\", \"Meta pages\", \"My LinkedIn profile\".",
                 style = MaterialTheme.typography.bodySmall,
                 color = theme.replyText
             )
@@ -398,9 +399,11 @@ internal fun AppConnectorsSection(
                 theme = theme,
                 connector = connector,
                 isConnected = connector.key in uiState.connectedConnectors,
+                savedGmailAddress = if (connector == AppConnectorId.GMAIL) uiState.gmailAddress else "",
                 isTesting = uiState.testingConnectorKey == connector.key,
                 statusText = uiState.connectorTestStatus[connector.key],
                 onSaveToken = { token -> onSaveToken(connector, token) },
+                onSaveGmailCredentials = onSaveGmailCredentials,
                 onDisconnect = { onDisconnect(connector) },
                 onTest = { onTestConnector(connector) }
             )
@@ -413,16 +416,21 @@ private fun ConnectorCard(
     theme: JarvisThemeId,
     connector: AppConnectorId,
     isConnected: Boolean,
+    savedGmailAddress: String,
     isTesting: Boolean,
     statusText: String?,
     onSaveToken: (String) -> Unit,
+    onSaveGmailCredentials: (email: String, appPasswordOrToken: String) -> Unit,
     onDisconnect: () -> Unit,
     onTest: () -> Unit
 ) {
-    // Strictly in-memory remember (never rememberSaveable) so sensitive tokens never hit SavedState
+    val isGmail = connector == AppConnectorId.GMAIL
+    // Strictly in-memory remember (never rememberSaveable) so sensitive credentials never hit SavedState
     var expanded by remember(connector.key) { mutableStateOf(false) }
+    var gmailEmailInput by remember(connector.key, savedGmailAddress) { mutableStateOf(savedGmailAddress) }
     var tokenInput by remember(connector.key) { mutableStateOf("") }
     var showToken by remember(connector.key) { mutableStateOf(false) }
+    var validationError by remember(connector.key) { mutableStateOf<String?>(null) }
 
     AutomateCard(
         theme = theme,
@@ -456,6 +464,16 @@ private fun ConnectorCard(
                         )
                     }
                 }
+                if (isGmail && savedGmailAddress.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Account: $savedGmailAddress",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = theme.accent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = connector.capabilities,
@@ -476,13 +494,24 @@ private fun ConnectorCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             OutlinedButton(
-                onClick = { expanded = !expanded },
+                onClick = {
+                    expanded = !expanded
+                    validationError = null
+                },
                 border = BorderStroke(1.dp, theme.edge),
                 modifier = Modifier.testTag("connector_configure_${connector.key}")
             ) {
                 Icon(Icons.Outlined.Key, contentDescription = null, tint = theme.accent, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text(if (expanded) "Hide" else if (isConnected) "Update Token" else "Connect", color = theme.accent)
+                Text(
+                    text = when {
+                        expanded -> "Hide"
+                        isConnected && isGmail -> "Update Gmail"
+                        isConnected -> "Update Token"
+                        else -> "Connect"
+                    },
+                    color = theme.accent
+                )
             }
             if (isConnected) {
                 Button(
@@ -508,7 +537,9 @@ private fun ConnectorCard(
                 }
                 OutlinedButton(
                     onClick = {
+                        gmailEmailInput = ""
                         tokenInput = ""
+                        validationError = null
                         onDisconnect()
                     },
                     border = BorderStroke(1.dp, AlertCrimson.copy(alpha = 0.6f)),
@@ -526,18 +557,49 @@ private fun ConnectorCard(
                 style = MaterialTheme.typography.labelSmall,
                 color = InkSecondary
             )
-            Spacer(modifier = Modifier.height(6.dp))
+            if (isGmail) {
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = gmailEmailInput,
+                    onValueChange = {
+                        gmailEmailInput = it
+                        validationError = null
+                    },
+                    label = { Text("Gmail Address", color = InkSecondary) },
+                    placeholder = { Text("you@gmail.com", color = InkMuted) },
+                    singleLine = true,
+                    colors = automateTextFieldColors(theme),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("connector_gmail_address_input")
+                )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
             OutlinedTextField(
                 value = tokenInput,
-                onValueChange = { tokenInput = it },
-                placeholder = { Text("Paste OAuth / Personal Access Token…", color = InkMuted) },
+                onValueChange = {
+                    tokenInput = it
+                    validationError = null
+                },
+                label = {
+                    Text(
+                        text = if (isGmail) "16-char Google App Password (or OAuth2 Token)" else "OAuth / Personal Access Token",
+                        color = InkSecondary
+                    )
+                },
+                placeholder = {
+                    Text(
+                        text = if (isGmail) "xxxx xxxx xxxx xxxx" else "Paste OAuth / Personal Access Token…",
+                        color = InkMuted
+                    )
+                },
                 singleLine = true,
                 visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
                     IconButton(onClick = { showToken = !showToken }) {
                         Icon(
                             imageVector = if (showToken) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                            contentDescription = if (showToken) "Hide token" else "Show token",
+                            contentDescription = if (showToken) "Hide secret" else "Show secret",
                             tint = InkSecondary
                         )
                     }
@@ -547,12 +609,39 @@ private fun ConnectorCard(
                     .fillMaxWidth()
                     .testTag("connector_token_input_${connector.key}")
             )
+            if (!validationError.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = validationError!!,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AlertCrimson
+                )
+            }
             Spacer(modifier = Modifier.height(8.dp))
             Button(
                 onClick = {
-                    if (tokenInput.isNotBlank()) {
+                    if (isGmail) {
+                        val cleanEmail = gmailEmailInput.trim()
+                        val cleanSecret = tokenInput.trim()
+                        val isOAuth = cleanSecret.startsWith("ya29.")
+                        when {
+                            !isOAuth && !cleanEmail.contains("@") -> {
+                                validationError = "Enter your full Gmail address (e.g. you@gmail.com) along with your 16-char App Password."
+                            }
+                            cleanSecret.isBlank() && !isConnected -> {
+                                validationError = "Enter your 16-character Google App Password (from myaccount.google.com/apppasswords)."
+                            }
+                            else -> {
+                                onSaveGmailCredentials(cleanEmail, cleanSecret)
+                                tokenInput = ""
+                                validationError = null
+                                expanded = false
+                            }
+                        }
+                    } else if (tokenInput.isNotBlank()) {
                         onSaveToken(tokenInput)
                         tokenInput = ""
+                        validationError = null
                         expanded = false
                     }
                 },
@@ -562,7 +651,7 @@ private fun ConnectorCard(
                 ),
                 modifier = Modifier.testTag("connector_save_${connector.key}")
             ) {
-                Text("Save Encrypted Token")
+                Text(if (isGmail) "Save Encrypted Gmail" else "Save Encrypted Token")
             }
         }
 
@@ -583,3 +672,4 @@ private fun ConnectorCard(
         }
     }
 }
+

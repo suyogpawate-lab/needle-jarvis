@@ -11,6 +11,7 @@ import com.example.automation.AndroidAutomationExecutor
 import com.example.automation.AutomationOutcome
 import com.example.data.JarvisSettingsRepository
 import com.example.data.ProviderSecretStore
+import com.example.data.UserMemoryExtractor
 import com.example.integrations.AppConnectorsEngine
 import com.example.model.ChatMessage
 import com.example.model.JarvisAiProvider
@@ -22,6 +23,8 @@ import com.example.voice.TtsModelManager
 import com.example.voice.VoiceSessionMode
 import com.example.voice.WakeWordEngine
 import com.example.voice.WakeWordFilter
+import com.example.whatsapp.WhatsAppOutgoingDispatcher
+import com.example.whatsapp.WhatsAppOutgoingResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -65,6 +68,7 @@ class JarvisAssistantViewModel(application: Application) : AndroidViewModel(appl
     private val ragHub = LocalRagKnowledgeHub(application)
     private val connectorsEngine = AppConnectorsEngine(secretStore)
     private val ttsModelManager = TtsModelManager(application)
+    private val whatsAppOutgoing = WhatsAppOutgoingDispatcher(application, secretStore)
 
     private val _uiState = MutableStateFlow(GlobalAssistantUiState())
     val uiState: StateFlow<GlobalAssistantUiState> = _uiState.asStateFlow()
@@ -165,6 +169,16 @@ class JarvisAssistantViewModel(application: Application) : AndroidViewModel(appl
                 _uiState.update { it.copy(screenContext = ctx) }
             }
         }
+        viewModelScope.launch {
+            settingsRepo.chatHistoryFlow.collect { persisted ->
+                if (persisted.isNotEmpty() && !_uiState.value.isBusy) {
+                    val cur = _uiState.value.messages
+                    if (cur.isEmpty() || persisted.lastOrNull()?.id != cur.lastOrNull()?.id) {
+                        _uiState.update { it.copy(messages = persisted) }
+                    }
+                }
+            }
+        }
     }
 
     fun hasMicPermission(): Boolean =
@@ -259,7 +273,7 @@ class JarvisAssistantViewModel(application: Application) : AndroidViewModel(appl
         )
         _uiState.update {
             it.copy(
-                messages = (it.messages + userMsg).takeLast(12),
+                messages = (it.messages + userMsg).takeLast(60),
                 isBusy = true,
                 isListening = false,
                 partialTranscript = "",
@@ -271,6 +285,28 @@ class JarvisAssistantViewModel(application: Application) : AndroidViewModel(appl
         viewModelScope.launch {
             val startMs = System.currentTimeMillis()
             val activeSettings = settingsRepo.settingsFlow.first()
+
+            // 0. Natural permanent memory commands + passive durable fact capture
+            val explicitRemember = UserMemoryExtractor.extractExplicitNaturalRemember(processed)
+            if (explicitRemember != null) {
+                settingsRepo.addMemory("personal", explicitRemember)
+                completeTurn("Got it — I'll permanently remember that: $explicitRemember", "memory", startMs, fromVoice, activeSettings)
+                return@launch
+            }
+            val passiveFacts = UserMemoryExtractor.extractDurableFacts(processed)
+            if (passiveFacts.isNotEmpty()) {
+                passiveFacts.forEach { fact -> settingsRepo.addMemory(fact.scope, fact.text) }
+            }
+
+            // 0b. Smart outgoing WhatsApp commands ("WhatsApp Rahul saying...")
+            val memoriesNow = settingsRepo.memoriesFlow.first()
+            when (val waOut = whatsAppOutgoing.tryHandleOutgoingCommand(processed, memoriesNow)) {
+                is WhatsAppOutgoingResult.Handled -> {
+                    completeTurn(waOut.reply, "whatsapp:send", startMs, fromVoice, activeSettings)
+                    return@launch
+                }
+                WhatsAppOutgoingResult.NotMatched -> Unit
+            }
 
             // 1. Native Android device actions & intents (open app, flashlight, volume, timer, alarm, call, etc.)
             when (val auto = automationExecutor.tryHandle(processed)) {
@@ -320,7 +356,7 @@ class JarvisAssistantViewModel(application: Application) : AndroidViewModel(appl
                 timestampMs = System.currentTimeMillis(),
                 transport = activeSettings.aiProvider.envKey
             )
-            _uiState.update { it.copy(messages = (it.messages + placeholder).takeLast(12)) }
+            _uiState.update { it.copy(messages = (it.messages + placeholder).takeLast(60)) }
 
             val ragContext = ragHub.buildRagPromptContext(processed, maxHits = 3)
             val screenPreamble = if (_uiState.value.includeScreenContext) {
@@ -342,7 +378,8 @@ class JarvisAssistantViewModel(application: Application) : AndroidViewModel(appl
                 append(processed)
             }
 
-            val recent = _uiState.value.messages.dropLast(1)
+            // Drop the "Thinking…" placeholder AND the current user message so we never duplicate the last user turn
+            val recent = _uiState.value.messages.dropLast(2)
             val memories = settingsRepo.memoriesFlow.first()
 
             val res = providerClient.streamChat(
@@ -352,10 +389,11 @@ class JarvisAssistantViewModel(application: Application) : AndroidViewModel(appl
                 recentMessages = recent,
                 memories = memories,
                 onPartialText = { partial ->
+                    val visible = partial.replace(Regex("""\[REMEMBER\|[^\]]*]"""), "").trimEnd()
                     _uiState.update { cur ->
                         cur.copy(
                             messages = cur.messages.map { m ->
-                                if (m.id == streamId) m.copy(text = partial) else m
+                                if (m.id == streamId) m.copy(text = visible) else m
                             }
                         )
                     }
@@ -364,6 +402,13 @@ class JarvisAssistantViewModel(application: Application) : AndroidViewModel(appl
 
             val latency = System.currentTimeMillis() - startMs
             res.onSuccess { chatRes ->
+                val cleaned = UserMemoryExtractor.parseAndStripAiMemoryTags(chatRes.text)
+                if (cleaned.aiMemories.isNotEmpty()) {
+                    cleaned.aiMemories.forEach { mem ->
+                        settingsRepo.addMemory(mem.scope, mem.text)
+                    }
+                }
+                val finalText = cleaned.visibleText
                 _uiState.update { cur ->
                     cur.copy(
                         isBusy = false,
@@ -371,7 +416,7 @@ class JarvisAssistantViewModel(application: Application) : AndroidViewModel(appl
                         messages = cur.messages.map { m ->
                             if (m.id == streamId) {
                                 m.copy(
-                                    text = chatRes.text,
+                                    text = finalText,
                                     transport = "${chatRes.providerLabel}/${chatRes.modelUsed}",
                                     latencyMs = latency
                                 )
@@ -381,7 +426,8 @@ class JarvisAssistantViewModel(application: Application) : AndroidViewModel(appl
                         }
                     )
                 }
-                finishReplySpeech(chatRes.text, fromVoice, activeSettings)
+                settingsRepo.saveChatHistory(_uiState.value.messages.filterNot { it.text == "Thinking…" })
+                finishReplySpeech(finalText, fromVoice, activeSettings)
             }.onFailure { err ->
                 val msg = err.message ?: "Could not reach AI provider."
                 _uiState.update { cur ->
@@ -418,8 +464,11 @@ class JarvisAssistantViewModel(application: Application) : AndroidViewModel(appl
             it.copy(
                 isBusy = false,
                 presenceState = JarvisPresenceState.STANDBY,
-                messages = (it.messages + msg).takeLast(12)
+                messages = (it.messages + msg).takeLast(60)
             )
+        }
+        viewModelScope.launch {
+            settingsRepo.saveChatHistory(_uiState.value.messages.filterNot { it.text == "Thinking…" })
         }
         finishReplySpeech(reply, fromVoice, settings)
     }
