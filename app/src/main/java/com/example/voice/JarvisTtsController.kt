@@ -131,7 +131,10 @@ class JarvisTtsController(
         onLog: (String, Boolean) -> Unit
     ) {
         val clean = sanitizeForSpeech(text)
-        if (clean.isBlank()) return
+        if (clean.isBlank()) {
+            onSpeakingChanged(false, "empty")
+            return
+        }
 
         // Stop any currently playing utterance first
         edgeClient.interrupt()
@@ -156,7 +159,11 @@ class JarvisTtsController(
                 if (dl.isFailure) {
                     val err = dl.exceptionOrNull()?.message ?: "Download failed"
                     onLog("${provider.displayName} download failed ($err).", true)
-                    if (settings.fallbackAndroidTts) fallbackSpeak(clean, settings, onLog)
+                    if (settings.fallbackAndroidTts) {
+                        fallbackSpeak(clean, settings, onLog)
+                    } else {
+                        onSpeakingChanged(false, "download-failed")
+                    }
                     return
                 }
             }
@@ -260,6 +267,8 @@ class JarvisTtsController(
             onLog("${provider.displayName} failed ($err).", true)
             if (settings.fallbackAndroidTts) {
                 fallbackSpeak(clean, settings, onLog)
+            } else {
+                onSpeakingChanged(false, "tts-failed")
             }
         }
     }
@@ -287,12 +296,17 @@ class JarvisTtsController(
     private fun speakLocal(text: String, onLog: (String, Boolean) -> Unit) {
         if (!localReady) {
             onLog("On-device Android TTS engine is still initializing.", true)
+            onSpeakingChanged(false, "offline-not-ready")
             return
         }
         val activeName = runCatching { localTts.voice?.name }.getOrNull() ?: "en-GB"
         onLog("Speaking via offline Android voice ($activeName · pitch 0.85 / rate 0.94)", false)
         val utteranceId = "jarvis_${UUID.randomUUID()}"
-        localTts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        val status = localTts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        if (status != TextToSpeech.SUCCESS) {
+            onLog("Offline Android TTS speak() failed (code=$status).", true)
+            onSpeakingChanged(false, "offline-error")
+        }
     }
 
     fun interrupt(onLog: (String) -> Unit) {

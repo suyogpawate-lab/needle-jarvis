@@ -88,6 +88,8 @@ fun JarvisPresenceStage(
     isListening: Boolean,
     isSpeaking: Boolean,
     wakeWordActive: Boolean,
+    inVoiceConversation: Boolean = false,
+    conversationSecondsRemaining: Int = 0,
     sttLabel: String,
     ttsLabel: String,
     partialTranscript: String,
@@ -216,21 +218,49 @@ fun JarvisPresenceStage(
                     .padding(start = 10.dp, top = 8.dp)
             )
 
-            // Top-right `#chip` matching web/index.html: "<dots> specks of dust"
-            Surface(
-                color = OriginalChipBg.copy(alpha = 0.90f),
-                shape = RoundedCornerShape(6.dp),
+            // Top-right `#chip` matching web/index.html + live 15s conversation countdown pill
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(5.dp),
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(end = 8.dp, top = 8.dp)
             ) {
-                Text(
-                    text = "${numberFmt.format(stats.specks)} specks of dust",
-                    fontFamily = JetBrainsMonoFont,
-                    fontSize = 11.sp,
-                    color = OriginalChipText,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                )
+                Surface(
+                    color = OriginalChipBg.copy(alpha = 0.90f),
+                    shape = RoundedCornerShape(6.dp)
+                ) {
+                    Text(
+                        text = "${numberFmt.format(stats.specks)} specks of dust",
+                        fontFamily = JetBrainsMonoFont,
+                        fontSize = 11.sp,
+                        color = OriginalChipText,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+                if ((conversationSecondsRemaining > 0 || inVoiceConversation) && !isSpeaking) {
+                    val pillLabel = if (conversationSecondsRemaining > 0) {
+                        "CONVO · ${conversationSecondsRemaining}s"
+                    } else {
+                        "CONVO · LIVE"
+                    }
+                    Surface(
+                        onClick = onOrbClick,
+                        color = themeId.accent.copy(alpha = 0.22f),
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, themeId.accent.copy(alpha = 0.85f)),
+                        modifier = Modifier.testTag("conversation_countdown_pill")
+                    ) {
+                        Text(
+                            text = pillLabel,
+                            fontFamily = JetBrainsMonoFont,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = themeId.accent,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
             }
 
             // Unobtrusive bottom strip (keeps orb center 100% pure like the original)
@@ -244,11 +274,15 @@ fun JarvisPresenceStage(
             ) {
                 val caption = when {
                     partialTranscript.isNotBlank() -> "\"$partialTranscript\""
-                    isListening -> "Listening ($sttLabel)… tap orb to send"
-                    isSpeaking -> "Speaking ($ttsLabel)…"
-                    wakeWordActive -> "Hey Jarvis listening · tap orb to speak"
+                    conversationSecondsRemaining > 0 && !isSpeaking ->
+                        "15s window (${conversationSecondsRemaining}s) · keep talking or wait for wakeword"
+                    inVoiceConversation && !isSpeaking ->
+                        "Conversation active · listening…"
+                    isListening -> "Listening ($sttLabel)… tap orb to stop"
+                    isSpeaking -> "Speaking ($ttsLabel)… tap orb to interrupt"
+                    wakeWordActive -> "Hey Jarvis wakeword standby"
                     tokenUsageText.isNotBlank() -> tokenUsageText
-                    else -> "Tap orb to speak · $sttLabel / $ttsLabel"
+                    else -> "Tap orb for voice conversation · $sttLabel / $ttsLabel"
                 }
 
                 Text(

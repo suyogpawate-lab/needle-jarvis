@@ -23,6 +23,8 @@ data class BubbleUiSnapshot(
     val isSpeaking: Boolean = false,
     val isBusy: Boolean = false,
     val wakeWordActive: Boolean = false,
+    val inVoiceConversation: Boolean = false,
+    val conversationSecondsRemaining: Int = 0,
     val partialTranscript: String = "",
     val lastUserText: String = "",
     val lastReplyText: String = "",

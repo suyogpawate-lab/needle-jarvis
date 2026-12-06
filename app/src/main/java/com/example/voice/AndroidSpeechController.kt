@@ -11,15 +11,16 @@ import android.speech.SpeechRecognizer
 import java.util.Locale
 
 /**
- * On-device Android SpeechRecognizer controller providing instant partial transcripts
- * and live RMS amplitude levels for the HUD orb.
+ * On-device Android SpeechRecognizer controller providing instant partial transcripts,
+ * partial-result salvage on premature timeouts, and live RMS amplitude levels for the HUD orb.
  */
 class AndroidSpeechController(private val context: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
+    private var lastPartial = ""
 
-    fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
+    fun isAvailable(): Boolean = SystemSpeechRecognizerFactory.isAvailable(context)
 
     fun startListening(
         onRmsChanged: (Float) -> Unit,
@@ -28,14 +29,15 @@ class AndroidSpeechController(private val context: Context) {
         onError: (String) -> Unit
     ) {
         mainHandler.post {
-            if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            if (!SystemSpeechRecognizerFactory.isAvailable(context)) {
                 onError("Android SpeechRecognizer service is not available on this device.")
                 return@post
             }
 
             destroyInternal()
+            lastPartial = ""
 
-            val sr = SpeechRecognizer.createSpeechRecognizer(context)
+            val sr = SystemSpeechRecognizerFactory.create(context)
             recognizer = sr
             sr.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) = Unit
@@ -52,7 +54,15 @@ class AndroidSpeechController(private val context: Context) {
 
                 override fun onError(error: Int) {
                     onRmsChanged(0f)
-                    onError(mapErrorCode(error))
+                    val salvaged = lastPartial.trim()
+                    lastPartial = ""
+                    if (salvaged.isNotEmpty() &&
+                        (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                    ) {
+                        onResult(salvaged)
+                    } else {
+                        onError(mapErrorCode(error))
+                    }
                 }
 
                 override fun onResults(results: Bundle?) {
@@ -62,6 +72,8 @@ class AndroidSpeechController(private val context: Context) {
                         ?.firstOrNull()
                         .orEmpty()
                         .trim()
+                        .ifEmpty { lastPartial.trim() }
+                    lastPartial = ""
                     if (best.isNotEmpty()) {
                         onResult(best)
                     } else {
@@ -76,6 +88,7 @@ class AndroidSpeechController(private val context: Context) {
                         .orEmpty()
                         .trim()
                     if (partial.isNotEmpty()) {
+                        lastPartial = partial
                         onPartial(partial)
                     }
                 }
@@ -83,13 +96,20 @@ class AndroidSpeechController(private val context: Context) {
                 override fun onEvent(eventType: Int, params: Bundle?) = Unit
             })
 
+            val def = Locale.getDefault()
+            val langTag = if (def.language.equals("en", ignoreCase = true)) def.toLanguageTag() else "en-US"
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.ENGLISH.toLanguageTag())
+                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_600L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1_300L)
             }
-            sr.startListening(intent)
+            runCatching { sr.startListening(intent) }.onFailure { err ->
+                onError(err.message ?: "Could not start SpeechRecognizer")
+            }
         }
     }
 

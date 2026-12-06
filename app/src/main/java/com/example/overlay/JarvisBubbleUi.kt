@@ -388,7 +388,13 @@ fun ExpandedJarvisMiniPanel(
                         border = BorderStroke(0.8.dp, theme.accent.copy(alpha = 0.45f))
                     ) {
                         Text(
-                            text = snapshot.presenceState.label,
+                            text = when {
+                                snapshot.conversationSecondsRemaining > 0 && !snapshot.isSpeaking && !snapshot.isBusy ->
+                                    "CONVO · ${snapshot.conversationSecondsRemaining}s"
+                                snapshot.inVoiceConversation && !snapshot.isSpeaking && !snapshot.isBusy ->
+                                    "CONVO · LIVE"
+                                else -> snapshot.presenceState.label
+                            },
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
                             color = if (snapshot.presenceState == JarvisPresenceState.ALERT) AlertCrimson else theme.accent,
@@ -470,9 +476,13 @@ fun ExpandedJarvisMiniPanel(
                         Text(
                             text = when {
                                 snapshot.partialTranscript.isNotBlank() -> snapshot.partialTranscript
+                                snapshot.conversationSecondsRemaining > 0 && !snapshot.isSpeaking && !snapshot.isBusy ->
+                                    "15s window (${snapshot.conversationSecondsRemaining}s) · keep talking"
+                                snapshot.inVoiceConversation && !snapshot.isSpeaking && !snapshot.isBusy ->
+                                    "Conversation active · listening…"
                                 snapshot.isListening -> "Listening… tap orb to stop"
                                 snapshot.isBusy -> "Processing command…"
-                                snapshot.isSpeaking -> "Speaking… tap orb to mute"
+                                snapshot.isSpeaking -> "Speaking… tap orb to interrupt"
                                 else -> "Tap orb to speak or type below"
                             },
                             style = MaterialTheme.typography.bodySmall,

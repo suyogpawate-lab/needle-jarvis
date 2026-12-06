@@ -87,6 +87,37 @@ class ProviderSecretStore(context: Context) {
         }
     }
 
+    private val _connectedConnectors = MutableStateFlow(loadConnectedConnectorIds())
+    val connectedConnectorsFlow: StateFlow<Set<String>> = _connectedConnectors.asStateFlow()
+
+    fun getConnectorToken(connectorKey: String): String =
+        readDecrypted(connectorPrefKey(connectorKey))
+
+    fun saveConnectorToken(connectorKey: String, token: String) {
+        val clean = token.trim()
+        val editor = prefs.edit()
+        writeEncrypted(editor, connectorPrefKey(connectorKey), clean)
+        editor.apply()
+        _connectedConnectors.value = loadConnectedConnectorIds()
+    }
+
+    fun clearConnectorToken(connectorKey: String) {
+        prefs.edit().remove(connectorPrefKey(connectorKey)).apply()
+        _connectedConnectors.value = loadConnectedConnectorIds()
+    }
+
+    private fun connectorPrefKey(connectorKey: String): String =
+        "${CONNECTOR_PREFIX}${connectorKey.trim().lowercase()}"
+
+    private fun loadConnectedConnectorIds(): Set<String> =
+        prefs.all.keys
+            .filter { it.startsWith(CONNECTOR_PREFIX) }
+            .mapNotNull { prefKey ->
+                val id = prefKey.removePrefix(CONNECTOR_PREFIX)
+                if (readDecrypted(prefKey).isNotBlank()) id else null
+            }
+            .toSet()
+
     private fun loadAll(): ProviderApiKeys = ProviderApiKeys(
         groqKeysRaw = readDecrypted(KEY_GROQ),
         localApiKey = readDecrypted(KEY_LOCAL),
@@ -162,5 +193,6 @@ class ProviderSecretStore(context: Context) {
         const val KEY_LOCAL = "enc_local_key"
         const val KEY_OMNIROUTE = "enc_omniroute_key"
         const val KEY_CUSTOM = "enc_custom_key"
+        private const val CONNECTOR_PREFIX = "enc_connector_"
     }
 }

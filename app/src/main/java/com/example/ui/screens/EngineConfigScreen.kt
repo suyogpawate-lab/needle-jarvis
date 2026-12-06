@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Assistant
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
@@ -129,6 +130,10 @@ fun EngineConfigScreen(
     uiState: JarvisUiState,
     hasMicPermission: Boolean,
     hasOverlayPermission: Boolean,
+    isDefaultAssistant: Boolean,
+    onRequestDefaultAssistant: () -> Unit,
+    onOpenAssistantSettings: () -> Unit,
+    onPreviewGlobalAssistant: () -> Unit,
     onRequestMicPermission: (afterGrantAction: () -> Unit) -> Unit,
     onToggleBubble: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
@@ -1102,6 +1107,95 @@ fun EngineConfigScreen(
             }
         }
 
+        // Section 2A: Global Device Assistant (Replaces Google Assistant System-Wide)
+        item {
+            SectionCard(
+                title = "GLOBAL DEVICE ASSISTANT (SYSTEM-WIDE)",
+                subtitle = "Set JARVIS as your Android Digital Assistant to summon over any app via Power/Home long-press, corner swipe, headset button, or Quick Settings tile",
+                accent = theme.accent,
+                edge = theme.edge,
+                trailing = {
+                    Icon(
+                        imageVector = Icons.Filled.Assistant,
+                        contentDescription = null,
+                        tint = if (isDefaultAssistant) StatusOnline else theme.accent,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = if (isDefaultAssistant) {
+                            "DEFAULT DEVICE ASSISTANT: ACTIVE"
+                        } else {
+                            "DEFAULT DEVICE ASSISTANT: NOT SET YET"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isDefaultAssistant) StatusOnline else StatusWarn,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "• Long-press Power or Home button (or swipe from bottom corner) to pop up the floating JARVIS assistant sheet over any app.\n" +
+                        "• Reads optional screen context (page URL & visible text, excluding passwords) so you can ask \"Summarize this screen\".\n" +
+                        "• Also adds an \"Ask JARVIS\" Quick Settings tile to your Android notification shade.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = InkSecondary
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = if (isDefaultAssistant) onOpenAssistantSettings else onRequestDefaultAssistant,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isDefaultAssistant) CarbonElevated else theme.accent,
+                            contentColor = if (isDefaultAssistant) theme.accent else theme.onAccent
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("set_default_assistant_button")
+                    ) {
+                        Icon(
+                            imageVector = if (isDefaultAssistant) Icons.Filled.CheckCircle else Icons.Filled.Assistant,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (isDefaultAssistant) "Assistant Settings" else "Set as Default",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onPreviewGlobalAssistant,
+                        border = BorderStroke(1.dp, theme.accent),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("preview_global_assistant_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Launch,
+                            contentDescription = null,
+                            tint = theme.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Preview Sheet", style = MaterialTheme.typography.labelMedium, color = theme.accent)
+                    }
+                }
+            }
+        }
+
         // Section 2B: Floating JARVIS Bubble (AssistiveTouch Style Over Other Apps)
         item {
             SectionCard(
@@ -1181,7 +1275,7 @@ fun EngineConfigScreen(
             ) {
                 ToggleRow(
                     title = "Hands-Free \"Hey Jarvis\" Wake Word",
-                    subtitle = "100% native standalone wake listener + exact 10 wake responses & 20s follow-up",
+                    subtitle = "100% native standalone wake listener + exact 10 wake responses & 15s natural conversation",
                     checked = uiState.wakeWordActive,
                     accent = theme.accent,
                     onCheckedChange = { enable ->

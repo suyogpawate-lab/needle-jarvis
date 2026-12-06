@@ -541,6 +541,7 @@ data class JarvisSettings(
 
 enum class JarvisTab {
     HUD,
+    AUTOMATE,
     TERMINAL,
     ENGINE
 }

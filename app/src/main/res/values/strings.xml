@@ -1,6 +1,7 @@
 <resources>
     <string name="app_name">JARVIS</string>
     <string name="tab_console">JARVIS</string>
+    <string name="tab_automate">Automate</string>
     <string name="tab_terminal">Terminal</string>
     <string name="tab_engine">Engine</string>
     <string name="status_connected">TERMUX ONLINE</string>
@@ -31,4 +32,6 @@
     <string name="bubble_channel_desc">Keeps the floating JARVIS bubble active over other apps.</string>
     <string name="bubble_notif_title">JARVIS Bubble Active</string>
     <string name="bubble_notif_text">Tap the floating orb anytime for voice or quick commands.</string>
+    <string name="assistant_service_label">JARVIS Assistant</string>
+    <string name="assistant_tile_label">Ask JARVIS</string>
 </resources>

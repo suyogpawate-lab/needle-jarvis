@@ -49,8 +49,10 @@ import com.example.automation.AndroidAutomationExecutor
 import com.example.automation.AutomationOutcome
 import com.example.data.JarvisSettingsRepository
 import com.example.data.ProviderSecretStore
+import com.example.integrations.AppConnectorsEngine
 import com.example.model.JarvisAiProvider
 import com.example.model.JarvisPresenceState
+import com.example.rag.LocalRagKnowledgeHub
 import com.example.ui.theme.JarvisTheme
 import com.example.voice.AndroidSpeechController
 import com.example.voice.JarvisTtsController
@@ -100,6 +102,8 @@ class JarvisBubbleService : Service() {
     private var fallbackSecretStore: ProviderSecretStore? = null
     private var fallbackProviderClient: JarvisProviderClient? = null
     private var fallbackAutomation: AndroidAutomationExecutor? = null
+    private var fallbackRagHub: LocalRagKnowledgeHub? = null
+    private var fallbackConnectors: AppConnectorsEngine? = null
     private var fallbackSpeech: AndroidSpeechController? = null
     private var fallbackTts: JarvisTtsController? = null
 
@@ -378,6 +382,8 @@ class JarvisBubbleService : Service() {
             fallbackSecretStore = ProviderSecretStore(applicationContext)
             fallbackProviderClient = JarvisProviderClient()
             fallbackAutomation = AndroidAutomationExecutor(applicationContext)
+            fallbackRagHub = LocalRagKnowledgeHub(applicationContext)
+            fallbackConnectors = AppConnectorsEngine(fallbackSecretStore!!)
             fallbackSpeech = AndroidSpeechController(applicationContext)
             val modelMgr = TtsModelManager(applicationContext)
             fallbackTts = JarvisTtsController(applicationContext, modelMgr) { speaking, _ ->
@@ -455,33 +461,47 @@ class JarvisBubbleService : Service() {
                 is AutomationOutcome.Handled -> autoOutcome.reply
                 is AutomationOutcome.ScheduleRequest -> autoOutcome.reply
                 AutomationOutcome.NotMatched -> {
-                    val hasConfiguredProvider = when (settings.aiProvider) {
-                        JarvisAiProvider.GROQ -> keys.groqKeyCount > 0
-                        JarvisAiProvider.LOCAL, JarvisAiProvider.OMNIROUTE -> true
-                        JarvisAiProvider.CUSTOM -> settings.customBaseUrl.isNotBlank() && settings.customModel.isNotBlank()
-                    }
-                    val primaryRes = if (hasConfiguredProvider) {
-                        fallbackProviderClient!!.streamChat(
-                            settings = settings,
-                            apiKeys = keys,
-                            prompt = command,
-                            recentMessages = emptyList(),
-                            memories = emptyList(),
-                            onPartialText = { partial ->
-                                JarvisBubbleBus.updateSnapshot { it.copy(lastReplyText = partial) }
-                            }
+                    val connectorRes = fallbackConnectors?.tryExecuteNaturalCommand(command)
+                    if (connectorRes != null) {
+                        connectorRes.fold(
+                            onSuccess = { it.summary },
+                            onFailure = { it.message ?: "Connector request failed." }
                         )
                     } else {
-                        null
-                    }
-                    when {
-                        primaryRes == null ->
-                            "Add your AI provider key in JARVIS → Engine to enable AI replies."
-                        primaryRes.isSuccess ->
-                            primaryRes.getOrThrow().text
-                        else ->
-                            primaryRes.exceptionOrNull()?.message
-                                ?: "Couldn't reach AI provider. Check JARVIS → Engine settings."
+                        val hasConfiguredProvider = when (settings.aiProvider) {
+                            JarvisAiProvider.GROQ -> keys.groqKeyCount > 0
+                            JarvisAiProvider.LOCAL, JarvisAiProvider.OMNIROUTE -> true
+                            JarvisAiProvider.CUSTOM -> settings.customBaseUrl.isNotBlank() && settings.customModel.isNotBlank()
+                        }
+                        val ragContext = fallbackRagHub?.buildRagPromptContext(command, maxHits = 3).orEmpty()
+                        val effectivePrompt = if (ragContext.isNotBlank()) {
+                            "$ragContext\n\nUser request:\n$command"
+                        } else {
+                            command
+                        }
+                        val primaryRes = if (hasConfiguredProvider) {
+                            fallbackProviderClient!!.streamChat(
+                                settings = settings,
+                                apiKeys = keys,
+                                prompt = effectivePrompt,
+                                recentMessages = emptyList(),
+                                memories = emptyList(),
+                                onPartialText = { partial ->
+                                    JarvisBubbleBus.updateSnapshot { it.copy(lastReplyText = partial) }
+                                }
+                            )
+                        } else {
+                            null
+                        }
+                        when {
+                            primaryRes == null ->
+                                "Add your AI provider key in JARVIS → Engine to enable AI replies."
+                            primaryRes.isSuccess ->
+                                primaryRes.getOrThrow().text
+                            else ->
+                                primaryRes.exceptionOrNull()?.message
+                                    ?: "Couldn't reach AI provider. Check JARVIS → Engine settings."
+                        }
                     }
                 }
             }

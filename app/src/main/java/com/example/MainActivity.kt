@@ -21,9 +21,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
@@ -53,8 +55,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.assistant.GlobalAssistantHelper
 import com.example.model.JarvisTab
 import com.example.overlay.JarvisBubbleBus
+import com.example.ui.screens.AutomateHubScreen
 import com.example.ui.screens.EngineConfigScreen
 import com.example.ui.screens.HudConsoleScreen
 import com.example.ui.screens.TerminalLogsScreen
@@ -63,6 +67,7 @@ import com.example.ui.theme.InkSecondary
 import com.example.ui.theme.JarvisTheme
 import com.example.ui.theme.ObsidianBg
 import com.example.viewmodel.JarvisViewModel
+import com.example.whatsapp.WhatsAppAutoReplyBus
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -109,7 +114,39 @@ private fun JarvisApp(viewModel: JarvisViewModel = viewModel()) {
     }
 
     var hasOverlayPermission by remember { mutableStateOf(JarvisBubbleBus.canDrawOverlays(context)) }
+    var hasNotificationAccess by remember { mutableStateOf(WhatsAppAutoReplyBus.isNotificationAccessGranted(context)) }
+    var isDefaultAssistant by remember { mutableStateOf(GlobalAssistantHelper.isDefaultAssistant(context)) }
     var pendingStartBubbleAfterOverlayGrant by remember { mutableStateOf(false) }
+
+    val assistantRoleLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        isDefaultAssistant = GlobalAssistantHelper.isDefaultAssistant(context)
+    }
+
+    val requestDefaultAssistant: () -> Unit = {
+        runCatching {
+            assistantRoleLauncher.launch(GlobalAssistantHelper.buildDefaultAssistantIntent(context))
+        }.onFailure {
+            runCatching { context.startActivity(GlobalAssistantHelper.buildAssistantSettingsIntent()) }
+        }
+    }
+
+    val openAssistantSettings: () -> Unit = {
+        runCatching { context.startActivity(GlobalAssistantHelper.buildAssistantSettingsIntent()) }
+    }
+
+    val previewGlobalAssistant: () -> Unit = {
+        GlobalAssistantHelper.launchAssistantOverlay(context, autoStartVoice = hasMicPermission)
+    }
+
+    val ragDocumentPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importRagDocument(uri)
+        }
+    }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -124,6 +161,8 @@ private fun JarvisApp(viewModel: JarvisViewModel = viewModel()) {
             if (event == Lifecycle.Event.ON_RESUME) {
                 val granted = JarvisBubbleBus.canDrawOverlays(context)
                 hasOverlayPermission = granted
+                hasNotificationAccess = WhatsAppAutoReplyBus.isNotificationAccessGranted(context)
+                isDefaultAssistant = GlobalAssistantHelper.isDefaultAssistant(context)
                 if (granted && pendingStartBubbleAfterOverlayGrant) {
                     pendingStartBubbleAfterOverlayGrant = false
                     viewModel.setFloatingBubbleEnabled(true)
@@ -189,6 +228,37 @@ private fun JarvisApp(viewModel: JarvisViewModel = viewModel()) {
                         modifier = contentModifier
                     )
 
+                    JarvisTab.AUTOMATE -> AutomateHubScreen(
+                        uiState = uiState,
+                        hasNotificationAccess = hasNotificationAccess,
+                        onOpenNotificationAccessSettings = {
+                            context.startActivity(WhatsAppAutoReplyBus.buildNotificationListenerSettingsIntent())
+                        },
+                        onUpdateWhatsAppConfig = viewModel::updateWhatsAppConfig,
+                        onAddSelectedGroup = viewModel::addSelectedWhatsAppGroup,
+                        onRemoveSelectedGroup = viewModel::removeSelectedWhatsAppGroup,
+                        onApproveWhatsAppReply = viewModel::approveWhatsAppReply,
+                        onDismissWhatsAppReply = viewModel::dismissWhatsAppReply,
+                        onClearWhatsAppActivity = viewModel::clearWhatsAppActivity,
+                        onPickRagDocument = {
+                            ragDocumentPicker.launch(
+                                arrayOf(
+                                    "text/*",
+                                    "application/pdf",
+                                    "application/json",
+                                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                                )
+                            )
+                        },
+                        onAddRagNote = viewModel::addRagNote,
+                        onDeleteRagDocument = viewModel::deleteRagDocument,
+                        onSearchRag = viewModel::searchRag,
+                        onSaveConnectorToken = viewModel::saveConnectorToken,
+                        onDisconnectConnector = viewModel::disconnectConnector,
+                        onTestConnector = viewModel::testConnector,
+                        modifier = contentModifier
+                    )
+
                     JarvisTab.TERMINAL -> TerminalLogsScreen(
                         uiState = uiState,
                         onSelectFilter = viewModel::setLogFilter,
@@ -204,6 +274,10 @@ private fun JarvisApp(viewModel: JarvisViewModel = viewModel()) {
                         uiState = uiState,
                         hasMicPermission = hasMicPermission,
                         hasOverlayPermission = hasOverlayPermission,
+                        isDefaultAssistant = isDefaultAssistant,
+                        onRequestDefaultAssistant = requestDefaultAssistant,
+                        onOpenAssistantSettings = openAssistantSettings,
+                        onPreviewGlobalAssistant = previewGlobalAssistant,
                         onRequestMicPermission = requestMicWithAction,
                         onToggleBubble = toggleFloatingBubble,
                         onOpenOverlaySettings = openOverlaySettings,
@@ -312,6 +386,7 @@ private fun JarvisApp(viewModel: JarvisViewModel = viewModel()) {
 private fun TabIcon(tab: JarvisTab, selected: Boolean) {
     val icon = when (tab) {
         JarvisTab.HUD -> if (selected) Icons.Filled.GraphicEq else Icons.Outlined.GraphicEq
+        JarvisTab.AUTOMATE -> if (selected) Icons.Filled.Hub else Icons.Outlined.Hub
         JarvisTab.TERMINAL -> if (selected) Icons.Filled.Terminal else Icons.Outlined.Terminal
         JarvisTab.ENGINE -> if (selected) Icons.Filled.Tune else Icons.Outlined.Tune
     }
@@ -321,6 +396,7 @@ private fun TabIcon(tab: JarvisTab, selected: Boolean) {
 @Composable
 private fun tabLabel(tab: JarvisTab): String = when (tab) {
     JarvisTab.HUD -> stringResource(R.string.tab_console)
+    JarvisTab.AUTOMATE -> stringResource(R.string.tab_automate)
     JarvisTab.TERMINAL -> stringResource(R.string.tab_terminal)
     JarvisTab.ENGINE -> stringResource(R.string.tab_engine)
 }

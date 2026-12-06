@@ -377,6 +377,8 @@ fun HudConsoleScreen(
             isListening = uiState.isListening,
             isSpeaking = uiState.isSpeaking,
             wakeWordActive = uiState.wakeWordActive,
+            inVoiceConversation = uiState.inVoiceConversation,
+            conversationSecondsRemaining = uiState.conversationSecondsRemaining,
             sttLabel = when (uiState.settings.sttEngine) {
                 SttEngine.ANDROID_LIVE -> "LIVE"
                 SttEngine.GROQ_WHISPER -> "WHISPER"

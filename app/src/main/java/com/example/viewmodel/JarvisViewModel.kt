@@ -1,7 +1,11 @@
 package com.example.viewmodel
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.CodingTaskClassifier
@@ -11,6 +15,8 @@ import com.example.automation.AutomationOutcome
 import com.example.data.JarvisSettingsRepository
 import com.example.data.ProviderApiKeys
 import com.example.data.ProviderSecretStore
+import com.example.integrations.AppConnectorId
+import com.example.integrations.AppConnectorsEngine
 import com.example.model.ChatMessage
 import com.example.model.JarvisAiProvider
 import com.example.model.JarvisPresenceState
@@ -29,6 +35,9 @@ import com.example.model.TtsProvider
 import com.example.network.JarvisLocalClient
 import com.example.overlay.BubbleUiSnapshot
 import com.example.overlay.JarvisBubbleBus
+import com.example.rag.LocalRagKnowledgeHub
+import com.example.rag.RagDocument
+import com.example.rag.RagSearchHit
 import com.example.termux.TermuxBridge
 import com.example.termux.TermuxCommandResult
 import com.example.voice.AndroidSpeechController
@@ -38,8 +47,13 @@ import com.example.voice.NativeVoiceOption
 import com.example.voice.TtsDownloadProgress
 import com.example.voice.TtsModelManager
 import com.example.voice.TtsPackStatus
+import com.example.voice.VoiceSessionMode
 import com.example.voice.WakeWordEngine
 import com.example.voice.WakeWordFilter
+import com.example.whatsapp.PendingWhatsAppReply
+import com.example.whatsapp.WhatsAppActivityEntry
+import com.example.whatsapp.WhatsAppAutoReplyBus
+import com.example.whatsapp.WhatsAppAutoReplyConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
@@ -81,13 +95,35 @@ data class JarvisUiState(
     val isSpeaking: Boolean = false,
     val isBusy: Boolean = false,
     val wakeWordActive: Boolean = false,
+    val voiceSessionMode: VoiceSessionMode = VoiceSessionMode.OFF,
+    val conversationSecondsRemaining: Int = 0,
     val isBubbleActive: Boolean = false,
     val liveAudioLevel: Float = 0f,
     val partialTranscript: String = "",
     val activeTtsLabel: String = "",
     val autoScrollLogs: Boolean = true,
-    val statusBanner: String? = null
-)
+    val statusBanner: String? = null,
+    // Local RAG Knowledge Hub
+    val ragDocuments: List<RagDocument> = emptyList(),
+    val ragSearchResults: List<RagSearchHit> = emptyList(),
+    val ragStatusMessage: String? = null,
+    // Official Host-Pinned App Connectors
+    val connectedConnectors: Set<String> = emptySet(),
+    val connectorTestStatus: Map<String, String> = emptyMap(),
+    val testingConnectorKey: String? = null,
+    // WhatsApp Auto-Reply (DMs Only + Selected Groups Discussion)
+    val whatsAppConfig: WhatsAppAutoReplyConfig = WhatsAppAutoReplyConfig(),
+    val whatsAppListenerConnected: Boolean = false,
+    val whatsAppDiscoveredGroups: List<String> = emptyList(),
+    val whatsAppPendingReplies: List<PendingWhatsAppReply> = emptyList(),
+    val whatsAppActivity: List<WhatsAppActivityEntry> = emptyList()
+) {
+    val inVoiceConversation: Boolean
+        get() = voiceSessionMode == VoiceSessionMode.CONVO_USER_SPEAKING ||
+            voiceSessionMode == VoiceSessionMode.CONVO_TIMEOUT_WINDOW ||
+            voiceSessionMode == VoiceSessionMode.CONVO_ASSISTANT_BUSY ||
+            conversationSecondsRemaining > 0
+}
 
 /**
  * Coordinates JARVIS completely standalone on Android 10+:
@@ -109,24 +145,46 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private val androidSpeech = AndroidSpeechController(application)
     private val automationExecutor = AndroidAutomationExecutor(application)
     private val ttsModelManager = TtsModelManager(application)
+    private val ragHub = LocalRagKnowledgeHub(application)
+    private val connectorsEngine = AppConnectorsEngine(secretStore)
+
+    @Volatile
+    private var openConversationAfterTts = false
+
+    @Volatile
+    private var didApplyInitialWakeSetting = false
 
     private val ttsController = JarvisTtsController(application, ttsModelManager) { speaking, label ->
         if (speaking) {
-            wakeWordEngine.pause()
-        } else if (_uiState.value.wakeWordActive) {
-            wakeWordEngine.resume()
-        }
-        _uiState.update { state ->
-            state.copy(
-                isSpeaking = speaking,
-                activeTtsLabel = if (speaking) label else "",
-                presenceState = when {
-                    speaking -> JarvisPresenceState.SPEAKING
-                    state.isListening -> JarvisPresenceState.LISTENING
-                    state.isBusy -> JarvisPresenceState.THINKING
-                    else -> JarvisPresenceState.STANDBY
-                }
-            )
+            wakeWordEngine.enterAssistantBusy()
+            _uiState.update { state ->
+                state.copy(
+                    isSpeaking = true,
+                    isListening = false,
+                    activeTtsLabel = label,
+                    presenceState = JarvisPresenceState.SPEAKING
+                )
+            }
+        } else {
+            val shouldOpenConversation = openConversationAfterTts
+            openConversationAfterTts = false
+            _uiState.update { state ->
+                state.copy(
+                    isSpeaking = false,
+                    activeTtsLabel = "",
+                    presenceState = when {
+                        shouldOpenConversation -> JarvisPresenceState.LISTENING
+                        state.isListening -> JarvisPresenceState.LISTENING
+                        state.isBusy -> JarvisPresenceState.THINKING
+                        else -> JarvisPresenceState.STANDBY
+                    }
+                )
+            }
+            if (shouldOpenConversation) {
+                openNaturalConversationWindow()
+            } else if (_uiState.value.wakeWordActive) {
+                wakeWordEngine.returnToWakeStandby()
+            }
         }
     }
 
@@ -142,15 +200,60 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update {
                     it.copy(
                         presenceState = JarvisPresenceState.LISTENING,
-                        partialTranscript = "Listening for command…"
+                        partialTranscript = "Yes, sir — listening…"
                     )
                 }
-                speakReply(ack)
+                if (_uiState.value.settings.autoSpeakReplies) {
+                    openConversationAfterTts = true
+                    speakReply(ack)
+                } else {
+                    openNaturalConversationWindow()
+                }
             }
         },
         onFollowUpCommand = { command ->
-            appendLog(LogSource.VOICE_STT, LogLevel.SUCCESS, "Follow-up voice command: \"$command\"")
+            appendLog(LogSource.VOICE_STT, LogLevel.SUCCESS, "Conversation turn: \"$command\"")
+            _uiState.update { it.copy(isListening = false, liveAudioLevel = 0f, partialTranscript = "") }
             sendCommand(command, fromVoice = true)
+        },
+        onSessionStateChanged = { mode, seconds ->
+            _uiState.update { state ->
+                val activeConvoListen = (mode == VoiceSessionMode.CONVO_USER_SPEAKING ||
+                    mode == VoiceSessionMode.CONVO_TIMEOUT_WINDOW) &&
+                    !state.isSpeaking && !state.isBusy
+                val manualMicActive = voiceJob?.isActive == true
+                state.copy(
+                    voiceSessionMode = mode,
+                    conversationSecondsRemaining = if (mode == VoiceSessionMode.CONVO_TIMEOUT_WINDOW) seconds else 0,
+                    isListening = activeConvoListen || (state.isListening && manualMicActive),
+                    presenceState = when {
+                        state.isSpeaking -> JarvisPresenceState.SPEAKING
+                        state.isBusy -> JarvisPresenceState.THINKING
+                        activeConvoListen -> JarvisPresenceState.LISTENING
+                        else -> JarvisPresenceState.STANDBY
+                    }
+                )
+            }
+        },
+        onConversationEnded = { byVoiceExit ->
+            _uiState.update { state ->
+                state.copy(
+                    voiceSessionMode = if (state.wakeWordActive) VoiceSessionMode.WAKEWORD_STANDBY else VoiceSessionMode.OFF,
+                    conversationSecondsRemaining = 0,
+                    isListening = false,
+                    liveAudioLevel = 0f,
+                    partialTranscript = "",
+                    presenceState = when {
+                        state.isSpeaking -> JarvisPresenceState.SPEAKING
+                        state.isBusy -> JarvisPresenceState.THINKING
+                        else -> JarvisPresenceState.STANDBY
+                    }
+                )
+            }
+            if (byVoiceExit && _uiState.value.settings.autoSpeakReplies) {
+                openConversationAfterTts = false
+                speakReply("Standing by, sir.")
+            }
         },
         onRmsLevel = { lvl ->
             _uiState.update { it.copy(liveAudioLevel = lvl) }
@@ -181,25 +284,77 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         val initialKeys = secretStore.currentKeys()
+        val initialWaConfig = WhatsAppAutoReplyBus.ensureLoaded(application)
         _uiState.update {
             it.copy(
                 providerKeys = initialKeys,
                 isBubbleActive = JarvisBubbleBus.isServiceRunning.value,
-                health = it.health.copy(groqKeyCount = initialKeys.groqKeyCount)
+                health = it.health.copy(
+                    groqKeyCount = initialKeys.groqKeyCount,
+                    knowledgeHubOnline = true
+                ),
+                ragDocuments = ragHub.currentDocuments(),
+                connectedConnectors = secretStore.connectedConnectorsFlow.value,
+                whatsAppConfig = initialWaConfig,
+                whatsAppListenerConnected = WhatsAppAutoReplyBus.isListenerConnected.value
             )
         }
         appendLog(
             LogSource.SYSTEM,
             LogLevel.INFO,
-            "JARVIS standalone ready (Groq keys=${initialKeys.groqKeyCount} · All 7 TTS engines · Native Wake/STT · Floating Bubble)"
+            "JARVIS standalone ready (Groq keys=${initialKeys.groqKeyCount} · Local RAG · 6 Connectors · WhatsApp Auto-Reply · Floating Bubble)"
         )
         JarvisBubbleBus.actionDelegate = bubbleDelegate
         observeBubbleSync()
         observeSettings()
         observeProviderKeys()
         observeMemories()
+        observeAutomationHub()
         startHealthLoop()
         refreshNativeVoicesDelayed()
+    }
+
+    private fun observeAutomationHub() {
+        viewModelScope.launch {
+            ragHub.documentsFlow.collect { docs ->
+                _uiState.update {
+                    it.copy(
+                        ragDocuments = docs,
+                        health = it.health.copy(knowledgeHubOnline = true)
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            secretStore.connectedConnectorsFlow.collect { connected ->
+                _uiState.update { it.copy(connectedConnectors = connected) }
+            }
+        }
+        viewModelScope.launch {
+            WhatsAppAutoReplyBus.configFlow.collect { cfg ->
+                _uiState.update { it.copy(whatsAppConfig = cfg) }
+            }
+        }
+        viewModelScope.launch {
+            WhatsAppAutoReplyBus.isListenerConnected.collect { active ->
+                _uiState.update { it.copy(whatsAppListenerConnected = active) }
+            }
+        }
+        viewModelScope.launch {
+            WhatsAppAutoReplyBus.discoveredGroups.collect { groups ->
+                _uiState.update { it.copy(whatsAppDiscoveredGroups = groups) }
+            }
+        }
+        viewModelScope.launch {
+            WhatsAppAutoReplyBus.pendingReplies.collect { pending ->
+                _uiState.update { it.copy(whatsAppPendingReplies = pending) }
+            }
+        }
+        viewModelScope.launch {
+            WhatsAppAutoReplyBus.activityLog.collect { items ->
+                _uiState.update { it.copy(whatsAppActivity = items) }
+            }
+        }
     }
 
     private fun observeBubbleSync() {
@@ -227,6 +382,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         isSpeaking = state.isSpeaking,
                         isBusy = state.isBusy,
                         wakeWordActive = state.wakeWordActive,
+                        inVoiceConversation = state.inVoiceConversation,
+                        conversationSecondsRemaining = state.conversationSecondsRemaining,
                         partialTranscript = state.partialTranscript,
                         lastUserText = lastUser,
                         lastReplyText = lastAssistant,
@@ -281,7 +438,63 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 ttsController.setPreferredNativeVoice(loaded.nativeVoiceName)
                 val packs = ttsModelManager.allPackStatuses(loaded.sherpaVoice, loaded.piperVoice)
                 _uiState.update { it.copy(settings = loaded, ttsPackStatuses = packs) }
+                if (!didApplyInitialWakeSetting) {
+                    didApplyInitialWakeSetting = true
+                    if (loaded.handsFreeWakeWord && hasMicPermission() && wakeWordEngine.isAvailable()) {
+                        _uiState.update { it.copy(wakeWordActive = true) }
+                        wakeWordEngine.startWakeStandby(loaded.wakeWordPhrase)
+                    }
+                }
             }
+        }
+    }
+
+    private fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(getApplication(), Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun openNaturalConversationWindow() {
+        if (!hasMicPermission() || !wakeWordEngine.isAvailable()) {
+            if (_uiState.value.wakeWordActive) wakeWordEngine.returnToWakeStandby()
+            return
+        }
+        _uiState.update {
+            it.copy(
+                isListening = true,
+                voiceSessionMode = VoiceSessionMode.CONVO_TIMEOUT_WINDOW,
+                conversationSecondsRemaining = (WakeWordEngine.CONVERSATION_TIMEOUT_MS / 1000L).toInt(),
+                presenceState = JarvisPresenceState.LISTENING
+            )
+        }
+        wakeWordEngine.startPostTurnTimeoutWindow(WakeWordEngine.CONVERSATION_TIMEOUT_MS)
+    }
+
+    fun endVoiceConversation() {
+        openConversationAfterTts = false
+        audioRecorder.requestStop()
+        androidSpeech.stopListening()
+        wakeWordEngine.endConversation(byVoiceExit = false)
+        _uiState.update {
+            it.copy(
+                isListening = false,
+                voiceSessionMode = if (it.wakeWordActive) VoiceSessionMode.WAKEWORD_STANDBY else VoiceSessionMode.OFF,
+                conversationSecondsRemaining = 0,
+                liveAudioLevel = 0f,
+                partialTranscript = "",
+                presenceState = if (it.isBusy) JarvisPresenceState.THINKING else JarvisPresenceState.STANDBY
+            )
+        }
+    }
+
+    private fun finishVoiceTurn(replyToSpeak: String?, fromVoice: Boolean) {
+        val speakEnabled = _uiState.value.settings.autoSpeakReplies
+        if (speakEnabled && !replyToSpeak.isNullOrBlank()) {
+            openConversationAfterTts = fromVoice
+            speakReply(replyToSpeak)
+        } else if (fromVoice) {
+            openNaturalConversationWindow()
+        } else if (_uiState.value.wakeWordActive) {
+            wakeWordEngine.returnToWakeStandby()
         }
     }
 
@@ -603,6 +816,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             settingsRepo.updateToggles(handsFreeWakeWord = enable)
         }
         if (enable) {
+            if (!hasMicPermission()) {
+                _uiState.update {
+                    it.copy(
+                        wakeWordActive = false,
+                        statusBanner = "Grant Microphone permission to enable \"Hey Jarvis\" wake word."
+                    )
+                }
+                return
+            }
             if (!wakeWordEngine.isAvailable()) {
                 _uiState.update {
                     it.copy(
@@ -613,10 +835,20 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 return
             }
             _uiState.update { it.copy(wakeWordActive = true) }
-            wakeWordEngine.start(_uiState.value.settings.wakeWordPhrase)
+            wakeWordEngine.startWakeStandby(_uiState.value.settings.wakeWordPhrase)
         } else {
-            wakeWordEngine.stop()
-            _uiState.update { it.copy(wakeWordActive = false, partialTranscript = "", liveAudioLevel = 0f) }
+            openConversationAfterTts = false
+            wakeWordEngine.stopAll()
+            _uiState.update {
+                it.copy(
+                    wakeWordActive = false,
+                    voiceSessionMode = VoiceSessionMode.OFF,
+                    conversationSecondsRemaining = 0,
+                    isListening = false,
+                    partialTranscript = "",
+                    liveAudioLevel = 0f
+                )
+            }
             appendLog(LogSource.VOICE_STT, LogLevel.INFO, "Hands-free wake-word stopped.")
         }
     }
@@ -735,10 +967,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
         val s = _uiState.value.settings
         val processed = if (fromVoice && s.stripWakeWord) {
-            WakeWordFilter.cleanWakePhrase(trimmed).ifEmpty { trimmed }
+            WakeWordFilter.cleanWakePhrase(trimmed, s.wakeWordPhrase).ifEmpty { trimmed }
         } else {
             trimmed
         }
+
+        // Pause mic cleanly while JARVIS processes this command
+        wakeWordEngine.enterAssistantBusy()
 
         // 1. Local HUD state preview & theme slash commands (matching jarvis_ui.py)
         when (processed.lowercase(Locale.US)) {
@@ -746,13 +981,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 val targetState = JarvisPresenceState.fromWire(processed.removePrefix("/"))
                 _uiState.update { it.copy(presenceState = targetState) }
                 appendLog(LogSource.SYSTEM, LogLevel.INFO, "Orb state -> ${targetState.label}")
+                finishVoiceTurn(null, fromVoice = false)
                 return
             }
 
             "/theme" -> {
                 cycleTheme()
                 val nowTheme = _uiState.value.settings.themeId
-                appendAssistantReply("Switched orb style to ${nowTheme.displayName}.", "hud", 1L)
+                val reply = "Switched orb style to ${nowTheme.displayName}."
+                appendAssistantReply(reply, "hud", 1L)
+                finishVoiceTurn(reply, fromVoice = fromVoice)
                 return
             }
         }
@@ -760,7 +998,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             val themeName = processed.substringAfter("/theme ").trim()
             val resolved = JarvisThemeId.fromWire(themeName)
             selectTheme(resolved)
-            appendAssistantReply("Switched orb style to ${resolved.displayName}.", "hud", 1L)
+            val reply = "Switched orb style to ${resolved.displayName}."
+            appendAssistantReply(reply, "hud", 1L)
+            finishVoiceTurn(reply, fromVoice = fromVoice)
             return
         }
 
@@ -776,6 +1016,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 messages = it.messages + userMsg,
                 presenceState = JarvisPresenceState.THINKING,
                 isBusy = true,
+                isListening = false,
                 partialTranscript = ""
             )
         }
@@ -783,9 +1024,34 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val startMs = System.currentTimeMillis()
 
-            // 2. Standalone persistent /remember, /project, /memory (no Termux)
-            if (handleMemoryCommandIfMatched(processed)) {
+            // 2. Standalone persistent /remember, /project, /memory & /rag (no Termux)
+            if (handleMemoryCommandIfMatched(processed, fromVoice)) {
                 _uiState.update { it.copy(isBusy = false, presenceState = JarvisPresenceState.STANDBY) }
+                return@launch
+            }
+            if (processed.startsWith("/rag ", ignoreCase = true)) {
+                val query = processed.substringAfter("/rag ").trim()
+                val hits = ragHub.search(query, limit = 5)
+                val latency = System.currentTimeMillis() - startMs
+                val reply = if (hits.isEmpty()) {
+                    "No Local RAG matches found for \"$query\". Import documents or notes in Automate → Local RAG."
+                } else {
+                    "Local RAG results for \"$query\":\n" + hits.mapIndexed { idx, hit ->
+                        "${idx + 1}. [${hit.documentName} #${hit.chunkNo + 1}] ${hit.content.take(240)}"
+                    }.joinToString("\n\n")
+                }
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        presenceState = JarvisPresenceState.STANDBY,
+                        ragSearchResults = hits
+                    )
+                }
+                appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, "Local RAG search '$query' -> ${hits.size} hits")
+                appendAssistantReply(reply, "local-rag", latency)
+                val spoken = if (hits.isEmpty()) "No local documents matched that query."
+                else "Found ${hits.size} matching excerpts in your local knowledge hub."
+                finishVoiceTurn(spoken, fromVoice = fromVoice)
                 return@launch
             }
 
@@ -796,7 +1062,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     _uiState.update { it.copy(isBusy = false, presenceState = JarvisPresenceState.STANDBY) }
                     appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, auto.logDetail)
                     appendAssistantReply(auto.reply, "android:${auto.category}", latency)
-                    if (s.autoSpeakReplies) speakReply(auto.reply)
+                    finishVoiceTurn(auto.reply, fromVoice = fromVoice)
                     return@launch
                 }
 
@@ -805,30 +1071,47 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     _uiState.update { it.copy(isBusy = false, presenceState = JarvisPresenceState.STANDBY) }
                     scheduleNativeAutomation(auto)
                     appendAssistantReply(auto.reply, "android:scheduler", latency)
-                    if (s.autoSpeakReplies) speakReply(auto.reply)
+                    finishVoiceTurn(auto.reply, fromVoice = fromVoice)
                     return@launch
                 }
 
                 AutomationOutcome.NotMatched -> Unit
             }
 
+            // 3b. Official Host-Pinned App Connectors (Gmail, GitHub, Reddit, YouTube, Meta, LinkedIn — no Termux)
+            val connectorResult = connectorsEngine.tryExecuteNaturalCommand(processed)
+            if (connectorResult != null) {
+                val latency = System.currentTimeMillis() - startMs
+                _uiState.update { it.copy(isBusy = false, presenceState = JarvisPresenceState.STANDBY) }
+                connectorResult.onSuccess { res ->
+                    appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, "Connector [${res.connector.displayName}] OK")
+                    appendAssistantReply(res.summary, "connector:${res.connector.key}", latency)
+                    finishVoiceTurn(res.summary.lineSequence().take(3).joinToString(". "), fromVoice = fromVoice)
+                }.onFailure { err ->
+                    val msg = err.message ?: "App connector request failed."
+                    appendLog(LogSource.AUTOMATION, LogLevel.WARN, msg)
+                    appendAssistantReply(msg, "connector:error", latency)
+                    finishVoiceTurn(msg, fromVoice = fromVoice)
+                }
+                return@launch
+            }
+
             // 4. ONLY coding/shell/git/repository tasks route to Termux!
             val isCodingTask = CodingTaskClassifier.isCodingOrTermuxTask(processed)
             if (isCodingTask) {
                 val termuxCommand = CodingTaskClassifier.stripExplicitPrefix(processed)
-                val handledByTermux = dispatchCodingTaskToTermux(termuxCommand, startMs)
+                val handledByTermux = dispatchCodingTaskToTermux(termuxCommand, startMs, fromVoice)
                 if (handledByTermux) return@launch
             }
 
             // 5. All non-coding requests (or coding fallback if Termux isn't installed) run
             //    natively using the exact Termux AI provider stack (Groq / Local / OmniRoute / Custom)
-            //    with automatic fallback so it works with zero Termux dependency!
-            runNativeAiProvider(processed, isCodingFallback = isCodingTask, startMs = startMs)
+            //    with automatic Local RAG grounding and zero Termux dependency!
+            runNativeAiProvider(processed, isCodingFallback = isCodingTask, startMs = startMs, fromVoice = fromVoice)
         }
     }
 
-    private suspend fun handleMemoryCommandIfMatched(input: String): Boolean {
-        val s = _uiState.value.settings
+    private suspend fun handleMemoryCommandIfMatched(input: String, fromVoice: Boolean): Boolean {
         val lower = input.lowercase(Locale.US)
         return when {
             lower.startsWith("/remember ") -> {
@@ -837,7 +1120,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 val reply = "Saved to personal memory: $fact"
                 appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, "/remember -> $fact")
                 appendAssistantReply(reply, "memory", 2L)
-                if (s.autoSpeakReplies) speakReply(reply)
+                finishVoiceTurn(reply, fromVoice = fromVoice)
                 true
             }
 
@@ -847,7 +1130,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 val reply = "Saved to project memory: $fact"
                 appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, "/project -> $fact")
                 appendAssistantReply(reply, "memory", 2L)
-                if (s.autoSpeakReplies) speakReply(reply)
+                finishVoiceTurn(reply, fromVoice = fromVoice)
                 true
             }
 
@@ -856,7 +1139,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 val reply = "Cleared all saved personal and project memory."
                 appendLog(LogSource.AUTOMATION, LogLevel.INFO, reply)
                 appendAssistantReply(reply, "memory", 2L)
-                if (s.autoSpeakReplies) speakReply(reply)
+                finishVoiceTurn(reply, fromVoice = fromVoice)
                 true
             }
 
@@ -874,7 +1157,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 appendLog(LogSource.AUTOMATION, LogLevel.INFO, "Loaded ${facts.size} memory items")
                 appendAssistantReply(reply, "memory", 2L)
-                if (s.autoSpeakReplies) speakReply(if (facts.isEmpty()) reply else "You have ${facts.size} saved memory items.")
+                finishVoiceTurn(if (facts.isEmpty()) reply else "You have ${facts.size} saved memory items.", fromVoice = fromVoice)
                 true
             }
 
@@ -917,7 +1200,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
      * 2) Coding agent requests -> `JARVIS_CODING_COMMAND` (`claude -p {prompt}` / `codex`)
      *    or `jarvis_http_bridge.py` / `jarvis_bridge.py` if configured.
      */
-    private suspend fun dispatchCodingTaskToTermux(command: String, startMs: Long): Boolean {
+    private suspend fun dispatchCodingTaskToTermux(command: String, startMs: Long, fromVoice: Boolean): Boolean {
         val s = _uiState.value.settings
         if (!termuxBridge.isTermuxInstalled()) {
             appendLog(
@@ -953,12 +1236,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }.ifBlank { "Command exited with code ${cmd?.exitCode ?: 0}." }
                 appendAssistantReply(out, "termux:shell", latency)
-                if (s.autoSpeakReplies) {
-                    speakReply(if (cmd?.isSuccess == true) "Coding shell command completed." else "The shell command returned an error.")
-                }
+                val spoken = if (cmd?.isSuccess == true) "Coding shell command completed." else "The shell command returned an error."
+                finishVoiceTurn(spoken, fromVoice = fromVoice)
             }.onFailure { err ->
                 appendLog(LogSource.TERMUX, LogLevel.ERROR, err.message ?: "Termux coding shell failed")
                 appendSystemNote("Termux coding error: ${err.message}")
+                finishVoiceTurn(null, fromVoice = false)
             }
             return true
         }
@@ -974,7 +1257,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(isBusy = false, presenceState = JarvisPresenceState.STANDBY) }
                 val out = cmd.stdout.trim()
                 appendAssistantReply(out, "termux:coding", latency)
-                if (s.autoSpeakReplies) speakReply("Coding task completed in Termux.")
+                finishVoiceTurn("Coding task completed in Termux.", fromVoice = fromVoice)
                 return true
             }
         }
@@ -988,7 +1271,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(isBusy = false, presenceState = JarvisPresenceState.STANDBY) }
             val out = cliCmd.stdout.trim()
             appendAssistantReply(out, "termux:coding", latency)
-            if (s.autoSpeakReplies) speakReply(out)
+            finishVoiceTurn(out, fromVoice = fromVoice)
             return true
         }
 
@@ -1014,7 +1297,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
      *   2) Matches `JARVIS_AI_FALLBACK_PROVIDER=local` if Groq fails and Local AI is reachable.
      *   3) Guides the user to add their own key or local server in the Engine tab if none is configured.
      */
-    private suspend fun runNativeAiProvider(prompt: String, isCodingFallback: Boolean, startMs: Long) {
+    private suspend fun runNativeAiProvider(prompt: String, isCodingFallback: Boolean, startMs: Long, fromVoice: Boolean) {
         val s = _uiState.value.settings
         val streamId = "ai_${System.currentTimeMillis()}"
         val activeModelLabel = when (s.aiProvider) {
@@ -1024,10 +1307,20 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             JarvisAiProvider.CUSTOM -> "custom/${s.customModel.ifBlank { "model" }}"
         }
 
-        val effectivePrompt = if (isCodingFallback) {
-            "$prompt\n(Note: Termux coding runtime is not connected right now, so provide the exact code or commands clearly.)"
-        } else {
-            prompt
+        val ragContext = ragHub.buildRagPromptContext(prompt, maxHits = 4)
+        if (ragContext.isNotBlank()) {
+            appendLog(LogSource.AUTOMATION, LogLevel.INFO, "Grounded AI prompt with Local RAG knowledge excerpts")
+        }
+
+        val effectivePrompt = buildString {
+            if (ragContext.isNotBlank()) {
+                append(ragContext)
+                append("\n\nUser request:\n")
+            }
+            append(prompt)
+            if (isCodingFallback) {
+                append("\n(Note: Termux coding runtime is not connected right now, so provide the exact code or commands clearly.)")
+            }
         }
 
         val placeholder = ChatMessage(
@@ -1068,7 +1361,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     text = res.text,
                     transport = "${res.providerLabel}/${res.modelUsed}",
                     usageSummary = res.usageSummary,
-                    startMs = startMs
+                    startMs = startMs,
+                    fromVoice = fromVoice
                 )
                 return
             } else {
@@ -1096,7 +1390,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     text = res.text,
                     transport = "local/${res.modelUsed}",
                     usageSummary = res.usageSummary,
-                    startMs = startMs
+                    startMs = startMs,
+                    fromVoice = fromVoice
                 )
                 return
             }
@@ -1133,7 +1428,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         text: String,
         transport: String,
         usageSummary: String,
-        startMs: Long
+        startMs: Long,
+        fromVoice: Boolean
     ) {
         val latency = System.currentTimeMillis() - startMs
         _uiState.update { cur ->
@@ -1151,9 +1447,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         appendLog(LogSource.AI, LogLevel.SUCCESS, "$transport replied (${latency}ms, ${text.length} chars)")
-        if (_uiState.value.settings.autoSpeakReplies) {
-            speakReply(text)
-        }
+        finishVoiceTurn(text, fromVoice = fromVoice)
     }
 
     private fun failStreamMessage(streamId: String, errorText: String) {
@@ -1168,13 +1462,25 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 }
             )
         }
+        if (_uiState.value.wakeWordActive) {
+            wakeWordEngine.returnToWakeStandby()
+        }
     }
 
     fun toggleVoiceInput() {
-        if (_uiState.value.isListening) {
-            stopVoiceInput()
-        } else {
-            startVoiceInput()
+        val cur = _uiState.value
+        when {
+            cur.isSpeaking -> {
+                // Natural barge-in: tap orb while JARVIS is speaking -> mute and listen immediately for 15s
+                openConversationAfterTts = true
+                interruptTts()
+            }
+            cur.isListening || cur.inVoiceConversation -> {
+                endVoiceConversation()
+            }
+            else -> {
+                startVoiceInput()
+            }
         }
     }
 
@@ -1187,7 +1493,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun startVoiceInput() {
         voiceJob?.cancel()
         val s = _uiState.value.settings
-        wakeWordEngine.pause()
+        wakeWordEngine.pauseForExternalMic()
 
         val currentKeys = secretStore.currentKeys()
         val effectiveStt = if (s.sttEngine == SttEngine.GROQ_WHISPER && currentKeys.groqKeyCount == 0) {
@@ -1230,7 +1536,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             )
                         }
                         appendLog(LogSource.VOICE_STT, LogLevel.WARN, err)
-                        if (_uiState.value.wakeWordActive) wakeWordEngine.resume()
+                        if (_uiState.value.wakeWordActive) wakeWordEngine.returnToWakeStandby()
                     }
                 )
             }
@@ -1258,7 +1564,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 statusBanner = err.message
                             )
                         }
-                        if (_uiState.value.wakeWordActive) wakeWordEngine.resume()
+                        if (_uiState.value.wakeWordActive) wakeWordEngine.returnToWakeStandby()
                         return@launch
                     }
 
@@ -1282,12 +1588,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             sendCommand(transcript, fromVoice = true)
                         } else {
                             _uiState.update { it.copy(presenceState = JarvisPresenceState.STANDBY) }
-                            if (_uiState.value.wakeWordActive) wakeWordEngine.resume()
+                            if (_uiState.value.wakeWordActive) wakeWordEngine.returnToWakeStandby()
                         }
                     }.onFailure { err ->
                         _uiState.update { it.copy(presenceState = JarvisPresenceState.ALERT, statusBanner = err.message) }
                         appendLog(LogSource.VOICE_STT, LogLevel.ERROR, err.message ?: "Groq Whisper STT failed")
-                        if (_uiState.value.wakeWordActive) wakeWordEngine.resume()
+                        if (_uiState.value.wakeWordActive) wakeWordEngine.returnToWakeStandby()
                     }
                 }
             }
@@ -1295,17 +1601,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun stopVoiceInput() {
-        audioRecorder.requestStop()
-        androidSpeech.stopListening()
-        _uiState.update {
-            it.copy(
-                isListening = false,
-                liveAudioLevel = 0f,
-                partialTranscript = "",
-                presenceState = if (it.isBusy) JarvisPresenceState.THINKING else JarvisPresenceState.STANDBY
-            )
-        }
-        if (_uiState.value.wakeWordActive) wakeWordEngine.resume()
+        endVoiceConversation()
     }
 
     fun speakReply(text: String) {
@@ -1364,6 +1660,173 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun clearChatHistory() {
         _uiState.update { it.copy(messages = emptyList()) }
         appendLog(LogSource.SYSTEM, LogLevel.INFO, "Cleared chat conversation.")
+    }
+
+    // -------------------------------------------------------------------------
+    // Local RAG Knowledge Hub Actions (Automate Tab)
+    // -------------------------------------------------------------------------
+
+    fun importRagDocument(uri: Uri) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(ragStatusMessage = "Indexing document into Local RAG…") }
+            val res = ragHub.importDocumentUri(uri)
+            res.onSuccess { info ->
+                _uiState.update { it.copy(ragStatusMessage = info.message) }
+                appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, info.message)
+            }.onFailure { err ->
+                val msg = err.message ?: "Failed to index document."
+                _uiState.update { it.copy(ragStatusMessage = msg, statusBanner = msg) }
+                appendLog(LogSource.AUTOMATION, LogLevel.ERROR, msg)
+            }
+        }
+    }
+
+    fun addRagNote(title: String, body: String) {
+        viewModelScope.launch {
+            val res = ragHub.addNote(title, body)
+            res.onSuccess { info ->
+                _uiState.update { it.copy(ragStatusMessage = info.message) }
+                appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, info.message)
+            }.onFailure { err ->
+                val msg = err.message ?: "Could not save Local RAG note."
+                _uiState.update { it.copy(ragStatusMessage = msg) }
+            }
+        }
+    }
+
+    fun deleteRagDocument(documentId: Long) {
+        viewModelScope.launch {
+            ragHub.deleteDocument(documentId)
+            _uiState.update {
+                it.copy(
+                    ragStatusMessage = "Removed document from Local RAG.",
+                    ragSearchResults = it.ragSearchResults.filterNot { hit -> hit.documentId == documentId }
+                )
+            }
+            appendLog(LogSource.AUTOMATION, LogLevel.INFO, "Deleted Local RAG document #$documentId")
+        }
+    }
+
+    fun searchRag(query: String) {
+        viewModelScope.launch {
+            val trimmed = query.trim()
+            if (trimmed.isEmpty()) {
+                _uiState.update { it.copy(ragSearchResults = emptyList(), ragStatusMessage = null) }
+                return@launch
+            }
+            val hits = ragHub.search(trimmed, limit = 8)
+            _uiState.update {
+                it.copy(
+                    ragSearchResults = hits,
+                    ragStatusMessage = if (hits.isEmpty()) "No local chunks matched \"$trimmed\"." else "Found ${hits.size} ranked chunks."
+                )
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Official Host-Pinned App Connectors Actions (Automate Tab)
+    // -------------------------------------------------------------------------
+
+    fun saveConnectorToken(connector: AppConnectorId, token: String) {
+        val clean = token.trim()
+        if (clean.isEmpty()) return
+        secretStore.saveConnectorToken(connector.key, clean)
+        _uiState.update { cur ->
+            cur.copy(
+                connectorTestStatus = cur.connectorTestStatus + (connector.key to "Encrypted token saved in AndroidKeyStore.")
+            )
+        }
+        appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, "Saved encrypted token for ${connector.displayName} connector.")
+    }
+
+    fun disconnectConnector(connector: AppConnectorId) {
+        secretStore.clearConnectorToken(connector.key)
+        _uiState.update { cur ->
+            cur.copy(
+                connectorTestStatus = cur.connectorTestStatus + (connector.key to "Disconnected & token wiped.")
+            )
+        }
+        appendLog(LogSource.AUTOMATION, LogLevel.INFO, "Disconnected ${connector.displayName} connector.")
+    }
+
+    fun testConnector(connector: AppConnectorId) {
+        viewModelScope.launch {
+            _uiState.update { cur ->
+                cur.copy(
+                    testingConnectorKey = connector.key,
+                    connectorTestStatus = cur.connectorTestStatus + (connector.key to "Testing ${connector.displayName} API…")
+                )
+            }
+            val res = connectorsEngine.testConnector(connector)
+            res.onSuccess { actionRes ->
+                _uiState.update { cur ->
+                    cur.copy(
+                        testingConnectorKey = null,
+                        connectorTestStatus = cur.connectorTestStatus + (connector.key to actionRes.summary)
+                    )
+                }
+                appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, "${connector.displayName} live test OK")
+            }.onFailure { err ->
+                val msg = err.message ?: "Connector test failed."
+                _uiState.update { cur ->
+                    cur.copy(
+                        testingConnectorKey = null,
+                        connectorTestStatus = cur.connectorTestStatus + (connector.key to msg)
+                    )
+                }
+                appendLog(LogSource.AUTOMATION, LogLevel.WARN, "${connector.displayName} test failed: $msg")
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // WhatsApp Auto-Reply Actions (DMs Only + Selected Groups Discussion)
+    // -------------------------------------------------------------------------
+
+    fun updateWhatsAppConfig(transform: (WhatsAppAutoReplyConfig) -> WhatsAppAutoReplyConfig) {
+        WhatsAppAutoReplyBus.updateConfig(getApplication(), transform)
+    }
+
+    fun addSelectedWhatsAppGroup(groupName: String) {
+        val clean = groupName.trim()
+        if (clean.isEmpty()) return
+        WhatsAppAutoReplyBus.updateConfig(getApplication()) { cur ->
+            if (cur.selectedGroups.any { it.equals(clean, ignoreCase = true) }) {
+                cur
+            } else {
+                cur.copy(selectedGroups = cur.selectedGroups + clean)
+            }
+        }
+        appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, "Added WhatsApp group to allowlist: $clean")
+    }
+
+    fun removeSelectedWhatsAppGroup(groupName: String) {
+        WhatsAppAutoReplyBus.updateConfig(getApplication()) { cur ->
+            cur.copy(selectedGroups = cur.selectedGroups.filterNot { it.equals(groupName, ignoreCase = true) })
+        }
+        appendLog(LogSource.AUTOMATION, LogLevel.INFO, "Removed WhatsApp group from allowlist: $groupName")
+    }
+
+    fun approveWhatsAppReply(pendingId: String) {
+        val res = WhatsAppAutoReplyBus.approvePendingReply(getApplication(), pendingId)
+        res.onSuccess { msg ->
+            appendLog(LogSource.AUTOMATION, LogLevel.SUCCESS, msg)
+            _uiState.update { it.copy(statusBanner = msg) }
+        }.onFailure { err ->
+            val msg = err.message ?: "Could not send WhatsApp reply."
+            appendLog(LogSource.AUTOMATION, LogLevel.WARN, msg)
+            _uiState.update { it.copy(statusBanner = msg) }
+        }
+    }
+
+    fun dismissWhatsAppReply(pendingId: String) {
+        WhatsAppAutoReplyBus.dismissPendingReply(pendingId)
+        appendLog(LogSource.AUTOMATION, LogLevel.INFO, "Skipped pending WhatsApp reply.")
+    }
+
+    fun clearWhatsAppActivity() {
+        WhatsAppAutoReplyBus.clearActivity()
     }
 
     fun runTermuxCommand(shellCommand: String) {
@@ -1473,7 +1936,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         scheduledJobs.clear()
         audioRecorder.requestStop()
         androidSpeech.release()
-        wakeWordEngine.stop()
+        wakeWordEngine.stopAll()
         ttsController.release()
     }
 }
