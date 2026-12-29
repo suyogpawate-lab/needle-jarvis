@@ -36,7 +36,7 @@ class TermuxBridge(private val context: Context) {
         )
         return runCatching {
             val result = shell.execute(
-                command = script,
+                command = if (workdir.isNotBlank()) script.replace(workdir, runtime.root.absolutePath) else script,
                 workingDirectory = runtime.root,
                 timeoutSeconds = (timeoutMs / 1000L).coerceIn(1L, 600L)
             )
