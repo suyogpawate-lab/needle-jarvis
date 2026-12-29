@@ -126,7 +126,7 @@ class TermuxBridge(private val context: Context) {
     }
 
     /**
-     * Starts jarvis_http_bridge.py (21339) and jarvis_ui.py / jarvis_web.py (8765) inside Termux.
+     * Starts the embedded JARVIS HTTP bridge (21339) and headless JARVIS Web UI (8765) through consolidated jarvis.py.
      */
     suspend fun startJarvisStack(jarvisDir: String, webPort: Int, bridgePort: Int): Result<TermuxCommandResult?> {
         val script = buildString {
@@ -160,7 +160,7 @@ class TermuxBridge(private val context: Context) {
     }
 
     /**
-     * Opens an interactive foreground Termux terminal running `python jarvis_ui.py`.
+     * Opens an interactive foreground Termux terminal running `./jarvis ui`.
      */
     suspend fun launchInteractiveJarvisUi(jarvisDir: String): Result<TermuxCommandResult?> {
         val script = "cd " + shellQuote(jarvisDir) + " && ./jarvis ui"
@@ -174,7 +174,7 @@ class TermuxBridge(private val context: Context) {
     }
 
     /**
-     * Runs a command through suyogpawate-lab/jarvis's exact CLI bridge (`jarvis_bridge.py`).
+     * Runs a command through the embedded `jarvis_bridge` module in the consolidated runtime.
      */
     suspend fun dispatchViaJarvisBridge(jarvisDir: String, command: String): Result<TermuxCommandResult?> {
         val script = "cd " + shellQuote(jarvisDir) + " && python3 jarvis.py --embedded-module jarvis_bridge " + shellQuote(command)
@@ -214,7 +214,7 @@ class TermuxBridge(private val context: Context) {
 
     /**
      * Transcribes a recorded 16kHz mono 16-bit PCM WAV using the repo's EXACT Whistle + Needle ARM64 binary:
-     *   ~/jarvis/android-arm64/needle --model ~/jarvis/whistle.cact --audio <wav> --audio-language en
+     *   ~/jarvis/binaries/needle --model ~/jarvis/models/whistle.cact --audio <wav> --audio-language en
      */
     suspend fun transcribeWithWhistleNeedle(
         jarvisDir: String,
