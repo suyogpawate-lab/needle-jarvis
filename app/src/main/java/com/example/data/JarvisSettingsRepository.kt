@@ -74,7 +74,7 @@ class JarvisSettingsRepository(private val context: Context) {
             customBaseUrl = prefs[Keys.CUSTOM_BASE_URL] ?: "",
             customModel = prefs[Keys.CUSTOM_MODEL] ?: "",
             codingCommandTemplate = prefs[Keys.CODING_CMD]?.takeIf { it.isNotBlank() } ?: "claude -p {prompt}",
-            jarvisDir = prefs[Keys.JARVIS_DIR] ?: "/data/data/com.termux/files/home/jarvis",
+            jarvisDir = prefs[Keys.JARVIS_DIR] ?: context.filesDir.resolve("jarvis").absolutePath,
             webPort = prefs[Keys.WEB_PORT] ?: 8765,
             bridgePort = prefs[Keys.BRIDGE_PORT] ?: 21339,
             ttsProvider = TtsProvider.fromEnv(prefs[Keys.TTS_PROVIDER]),
