@@ -129,26 +129,25 @@ class TermuxBridge(private val context: Context) {
      * Starts jarvis_http_bridge.py (21339) and jarvis_ui.py / jarvis_web.py (8765) inside Termux.
      */
     suspend fun startJarvisStack(jarvisDir: String, webPort: Int, bridgePort: Int): Result<TermuxCommandResult?> {
-        val dir = shellQuote(jarvisDir)
         val script = buildString {
-            append("cd ").append(dir).append(" || exit 1\n")
-            append("mkdir -p data voice/runtime\n")
-            append("if ! pgrep -f 'jarvis_http_bridge.py' >/dev/null 2>&1; then\n")
-            append("  nohup python jarvis_http_bridge.py >> data/http_bridge.log 2>&1 &\n")
-            append("  echo '[TERMUX] Started jarvis_http_bridge.py on :$bridgePort'\n")
+            append("cd ").append(shellQuote(jarvisDir)).append(" || exit 1\n")
+            append("[ -f jarvis.py ] || { echo '[TERMUX] Consolidated jarvis.py runtime not found' >&2; exit 2; }\n")
+            append("mkdir -p logs data voice/runtime\n")
+            append("if curl --fail --silent --max-time 2 http://127.0.0.1:$webPort/ >/dev/null 2>&1; then\n")
+            append("  echo '[TERMUX] JARVIS Web UI already online'\n")
             append("else\n")
-            append("  echo '[TERMUX] jarvis_http_bridge.py already running'\n")
-            append("fi\n")
-            append("if ! pgrep -f 'jarvis_ui.py|jarvis_web.py|jarvis.py' >/dev/null 2>&1; then\n")
-            append("  JARVIS_WEB=1 JARVIS_WEB_PORT=$webPort nohup python -c ")
-            append("'import jarvis, jarvis_ui, jarvis_web, time; jarvis.init_services(); url=jarvis_web.start(jarvis_ui, jarvis); print(\"[TERMUX] JARVIS Web ready at\", url, flush=True); ")
-            append("exec(\"while True: time.sleep(60)\")' >> data/ui.log 2>&1 &\n")
-            append("  echo '[TERMUX] Started headless JARVIS Web + Services on :$webPort'\n")
-            append("else\n")
-            append("  echo '[TERMUX] JARVIS runtime already active'\n")
+            append("  JARVIS_WEB=1 JARVIS_WEB_PORT=$webPort nohup python3 -c ")
+            append("'import jarvis, jarvis_ui, jarvis_web, time; jarvis.init_services(); url=jarvis_web.start(jarvis_ui, jarvis); print(\"[TERMUX] JARVIS Web ready at\", url, flush=True); exec(\"while True: time.sleep(60)\")' >> logs/ui.log 2>&1 &\n")
             append("fi\n")
             append("sleep 1\n")
-            append("ps -ef | grep -E 'jarvis|omniroute|knowledge_hub' | grep -v grep || true")
+            append("if curl --fail --silent --max-time 2 http://127.0.0.1:$bridgePort/health >/dev/null 2>&1; then\n")
+            append("  echo '[TERMUX] JARVIS HTTP bridge already online'\n")
+            append("else\n")
+            append("  nohup python3 jarvis.py --embedded-module jarvis_http_bridge >> logs/http_bridge.log 2>&1 &\n")
+            append("fi\n")
+            append("sleep 1\n")
+            append("curl --fail --silent --max-time 2 http://127.0.0.1:$webPort/ >/dev/null 2>&1 && echo '[TERMUX] JARVIS Web UI ready' || { echo '[TERMUX] Web UI did not become ready'; tail -n 40 logs/ui.log 2>/dev/null || true; exit 3; }\n")
+            append("curl --fail --silent --max-time 2 http://127.0.0.1:$bridgePort/health >/dev/null 2>&1 && echo '[TERMUX] JARVIS HTTP bridge ready' || { echo '[TERMUX] HTTP bridge did not become ready'; tail -n 40 logs/http_bridge.log 2>/dev/null || true; exit 4; }")
         }
         return runBash(
             script = script,
@@ -156,7 +155,7 @@ class TermuxBridge(private val context: Context) {
             label = "Start JARVIS Stack",
             background = true,
             awaitResult = true,
-            timeoutMs = 15_000L
+            timeoutMs = 25_000L
         )
     }
 
@@ -164,7 +163,7 @@ class TermuxBridge(private val context: Context) {
      * Opens an interactive foreground Termux terminal running `python jarvis_ui.py`.
      */
     suspend fun launchInteractiveJarvisUi(jarvisDir: String): Result<TermuxCommandResult?> {
-        val script = "cd ${shellQuote(jarvisDir)} && python jarvis_ui.py"
+        val script = "cd " + shellQuote(jarvisDir) + " && ./jarvis ui"
         return runBash(
             script = script,
             workdir = jarvisDir,
@@ -178,11 +177,11 @@ class TermuxBridge(private val context: Context) {
      * Runs a command through suyogpawate-lab/jarvis's exact CLI bridge (`jarvis_bridge.py`).
      */
     suspend fun dispatchViaJarvisBridge(jarvisDir: String, command: String): Result<TermuxCommandResult?> {
-        val script = "cd ${shellQuote(jarvisDir)} && python jarvis_bridge.py ${shellQuote(command)}"
+        val script = "cd " + shellQuote(jarvisDir) + " && python3 jarvis.py --embedded-module jarvis_bridge " + shellQuote(command)
         return runBash(
             script = script,
             workdir = jarvisDir,
-            label = "jarvis_bridge.py",
+            label = "JARVIS embedded command bridge",
             background = true,
             awaitResult = true,
             timeoutMs = 35_000L
@@ -225,15 +224,15 @@ class TermuxBridge(private val context: Context) {
         val script = buildString {
             append("cd ").append(shellQuote(jarvisDir)).append(" || exit 1\n")
             append("mkdir -p voice/runtime\n")
-            append("python -c \"import base64, pathlib; pathlib.Path('voice/runtime/_app_stream.wav').write_bytes(base64.b64decode('")
+            append("python3 -c \"import base64, pathlib; pathlib.Path('voice/runtime/_app_stream.wav').write_bytes(base64.b64decode('")
             append(b64)
             append("'))\"\n")
-            append("export LD_LIBRARY_PATH=\"${'$'}PWD/android-arm64:${'$'}{LD_LIBRARY_PATH:-}\"\n")
-            append("if [ ! -x android-arm64/needle ] || [ ! -f whistle.cact ]; then\n")
-            append("  echo 'ERROR: Missing android-arm64/needle or whistle.cact. Run: bash install.sh --with-voice' >&2\n")
+            append("export LD_LIBRARY_PATH=\"$(pwd)/binaries\"\n")
+            append("if [ ! -x binaries/needle ] || [ ! -f models/whistle.cact ]; then\n")
+            append("  echo 'ERROR: Missing binaries/needle or models/whistle.cact. Run: ./jarvis install' >&2\n")
             append("  exit 2\n")
             append("fi\n")
-            append("./android-arm64/needle --model whistle.cact --audio voice/runtime/_app_stream.wav --audio-language en")
+            append("./binaries/needle --model models/whistle.cact --audio voice/runtime/_app_stream.wav --audio-language en")
         }
         return runBash(
             script = script,
@@ -396,12 +395,7 @@ class TermuxBridge(private val context: Context) {
     suspend fun pullTermuxLogTail(jarvisDir: String, lines: Int = 25): Result<TermuxCommandResult?> {
         val script = buildString {
             append("cd ").append(shellQuote(jarvisDir)).append(" || exit 1\n")
-            append("for f in data/ui.log data/services.log data/http_bridge.log voice/runtime/listener.log; do\n")
-            append("  if [ -f \"${'$'}f\" ]; then\n")
-            append("    echo \"--- ${'$'}f ---\"\n")
-            append("    tail -n $lines \"${'$'}f\"\n")
-            append("  fi\n")
-            append("done")
+            append("tail -n $lines logs/ui.log logs/http_bridge.log logs/whatsapp_bridge.log logs/install.log data/services.log voice/runtime/listener.log 2>/dev/null || true")
         }
         return runBash(
             script = script,
