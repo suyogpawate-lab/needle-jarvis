@@ -80,13 +80,13 @@ import com.example.viewmodel.JarvisUiState
 
 private data class ShellMacro(val label: String, val command: String)
 
-private val TERMUX_MACROS = listOf(
-    ShellMacro("ps jarvis", "ps -ef | grep -E 'jarvis|omniroute|knowledge_hub|kitten|needle' | grep -v grep || echo 'No JARVIS processes running'"),
-    ShellMacro("tail ui.log", "tail -n 30 data/ui.log 2>/dev/null || echo 'data/ui.log not found'"),
-    ShellMacro("tail listener.log", "tail -n 30 voice/runtime/listener.log 2>/dev/null || echo 'listener.log not found'"),
-    ShellMacro("tail services.log", "tail -n 30 data/services.log 2>/dev/null || echo 'services.log not found'"),
-    ShellMacro("check voice", "ls -lh android-arm64/needle whistle.cact 2>&1; grep -E 'JARVIS_TTS|KITTEN' .env 2>/dev/null || true"),
-    ShellMacro("git status", "git status -sb")
+private val RUNTIME_MACROS = listOf(
+    ShellMacro("runtime files", "find . -maxdepth 2 -type f -print 2>/dev/null | head -n 80"),
+    ShellMacro("tail app logs", "for f in logs/*.log; do [ -f \"\$f\" ] && tail -n 30 \"\$f\"; done"),
+    ShellMacro("list voice assets", "find voice -maxdepth 3 -type f -print 2>/dev/null | head -n 80"),
+    ShellMacro("list model assets", "find models -maxdepth 2 -type f -print 2>/dev/null | head -n 80"),
+    ShellMacro("runtime directories", "ls -la . voice vision models memory integrations data logs 2>&1"),
+    ShellMacro("disk usage", "du -sh . 2>/dev/null")
 )
 
 @Composable
@@ -134,7 +134,7 @@ fun TerminalLogsScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "TERMUX LIVE STREAM",
+                    text = "JARVIS RUNTIME CONSOLE",
                     style = MaterialTheme.typography.titleMedium,
                     color = theme.accent
                 )
@@ -286,7 +286,7 @@ fun TerminalLogsScreen(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             contentPadding = PaddingValues(vertical = 8.dp)
         ) {
-            items(TERMUX_MACROS) { macro ->
+            items(RUNTIME_MACROS) { macro ->
                 Surface(
                     onClick = { onRunShellCommand(macro.command) },
                     shape = RoundedCornerShape(8.dp),

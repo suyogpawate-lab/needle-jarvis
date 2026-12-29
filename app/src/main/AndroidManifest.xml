@@ -14,11 +14,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
-    <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
 
     <queries>
-        <package android:name="com.termux" />
-        <package android:name="com.termux.api" />
         <package android:name="com.whatsapp" />
         <package android:name="com.whatsapp.w4b" />
         <package android:name="com.spotify.music" />
@@ -68,10 +65,6 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-
-        <receiver
-            android:name=".termux.TermuxResultReceiver"
-            android:exported="false" />
 
         <service
             android:name=".overlay.JarvisBubbleService"

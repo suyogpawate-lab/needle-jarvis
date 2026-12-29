@@ -152,7 +152,7 @@ fun HudConsoleScreen(
             .background(ObsidianBg)
             .padding(horizontal = 14.dp)
     ) {
-        // Top Brand, Standalone/Termux Telemetry & Wake-Word Toggle
+        // Top Brand, App Runtime Telemetry & Wake-Word Toggle
         Row(
             modifier = Modifier
                 .fillMaxWidth()
