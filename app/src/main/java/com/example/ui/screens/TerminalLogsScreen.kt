@@ -94,7 +94,7 @@ fun TerminalLogsScreen(
     uiState: JarvisUiState,
     onSelectFilter: (LogSource?) -> Unit,
     onToggleAutoScroll: () -> Unit,
-    onPullRuntimeLogs: () -> Unit,
+    onPullTermuxLogs: () -> Unit,
     onClearLogs: () -> Unit,
     onRunShellCommand: (String) -> Unit,
     onStartStack: () -> Unit,
@@ -159,7 +159,7 @@ fun TerminalLogsScreen(
                     )
                 }
                 IconButton(
-                    onClick = onPullRuntimeLogs,
+                    onClick = onPullTermuxLogs,
                     modifier = Modifier.testTag("terminal_pull_logs_button")
                 ) {
                     Icon(
