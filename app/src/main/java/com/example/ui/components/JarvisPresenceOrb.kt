@@ -222,7 +222,7 @@ fun JarvisPresenceStage(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 val caption = when {
-                    partialTranscript.isNotBlank() -> "\\"$partialTranscript\\""
+                    partialTranscript.isNotBlank() -> "\"$partialTranscript\""
                     conversationSecondsRemaining > 0 && !isSpeaking -> "Conversation · ${conversationSecondsRemaining}s remaining"
                     inVoiceConversation && !isSpeaking -> "Conversation active · listening…"
                     isListening -> "Listening ($sttLabel)… tap icon to stop"
