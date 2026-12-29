@@ -186,7 +186,7 @@ fun JarvisPresenceStage(
             ) {
                 Surface(color = OriginalChipBg.copy(alpha = 0.90f), shape = RoundedCornerShape(6.dp)) {
                     Text(
-                        text = "JARVIS · \${presenceState.wireName.uppercase(Locale.ROOT)}",
+                        text = "JARVIS · ${presenceState.wireName.uppercase(Locale.ROOT)}",
                         fontFamily = JetBrainsMonoFont,
                         fontSize = 10.sp,
                         color = OriginalChipText,
@@ -195,7 +195,7 @@ fun JarvisPresenceStage(
                 }
                 if ((conversationSecondsRemaining > 0 || inVoiceConversation) && !isSpeaking) {
                     val label = if (conversationSecondsRemaining > 0) {
-                        "CONVO · \${numberFmt.format(conversationSecondsRemaining)}s"
+                        "CONVO · ${numberFmt.format(conversationSecondsRemaining)}s"
                     } else "CONVO · LIVE"
                     Surface(
                         onClick = onOrbClick,
@@ -223,7 +223,7 @@ fun JarvisPresenceStage(
             ) {
                 val caption = when {
                     partialTranscript.isNotBlank() -> "\\"$partialTranscript\\""
-                    conversationSecondsRemaining > 0 && !isSpeaking -> "Conversation · \${conversationSecondsRemaining}s remaining"
+                    conversationSecondsRemaining > 0 && !isSpeaking -> "Conversation · ${conversationSecondsRemaining}s remaining"
                     inVoiceConversation && !isSpeaking -> "Conversation active · listening…"
                     isListening -> "Listening ($sttLabel)… tap icon to stop"
                     isSpeaking -> "Speaking ($ttsLabel)… tap icon to interrupt"
