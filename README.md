@@ -1,22 +1,43 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# JARVIS Android
 
-# Run and deploy your AI Studio app
+Standalone Android application for JARVIS. The app stores settings, chat history, memories, logs and runtime data in Android app-private storage under `files/jarvis/`. Termux is not a runtime dependency and is not launched by the app.
 
-This contains everything you need to run your app locally.
+## Build
 
-View your app in AI Studio: https://ai.studio/apps/a81bcc3d-f6e0-4a5b-b176-1a2331a5a4ec
+```sh
+./gradlew :app:testDebugUnitTest :app:assembleDebug
+```
 
-## Run Locally
+The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. GitHub Actions also builds the debug APK.
 
-**Prerequisites:**  [Android Studio](https://developer.android.com/studio)
+## Existing Android-native capabilities
 
+- Compose HUD and chat interface.
+- App-private settings, chat history and memory.
+- Android assistant integration and floating overlay services, subject to Android permissions and OEM restrictions.
+- Android audio capture, speech recognition and wake-word/conversation session handling.
+- Android TTS fallback and the existing neural TTS model manager.
+- Native device intents and automation flows.
+- Optional remote AI provider endpoints.
 
-1. Open Android Studio
-2. Select **Open** and choose the directory containing this project
-3. Allow Android Studio to fix any incompatibilities as it imports the project.
-4. Create a file named `.env` in the project directory and set `GEMINI_API_KEY` in that file to your Gemini API key (see `.env.example` for an example)
-5. Remove this line from the app's `build.gradle.kts` file: `signingConfig = signingConfigs.getByName("debugConfig")`
-6. Run the app on an emulator or physical device
-7. If you have already published your app in AI Studio, please [request upload key reset](https://support.google.com/googleplay/android-developer/answer/9842756#zippy=%2Crequest-an-upload-key-reset) in Google Play Console.
+## Runtime boundary
+
+The standalone shell foundation runs non-interactive commands using `/system/bin/sh`, with the working directory constrained to JARVIS app storage. It is not a PTY and does not provide a complete Linux userspace, package manager, Python/Node toolchain or interactive job control.
+
+The following are not yet bundled or fully ported into the Android APK and must not be assumed available offline:
+
+- The Python JARVIS service stack and its complete dependency/runtime environment.
+- A full PTY terminal and Linux-compatible command environment.
+- The Termux-side vision pipeline and its compatible Android inference path.
+- All Termux voice-engine implementations and their model assets.
+- The large local LLM weights used by the Termux installation.
+
+Existing Android-native speech, wake-word and TTS features are separate from those missing Termux-side engines. Models absent from the APK and app-private storage cannot be used offline. Android ARM64/Bionic compatibility must be validated for every native binary; Termux binaries cannot simply be copied into an APK.
+
+## Storage
+
+Normal operation does not require Termux or shared-storage access. Android removes app-private runtime data when the app is uninstalled or its data is cleared. Back up important data before uninstalling. A user-controlled export/import flow is not yet implemented.
+
+## Compatibility
+
+Minimum SDK is Android 10 (API 29). Background microphone behavior, overlays, notification access, default-assistant behavior and foreground services are subject to Android and device-vendor restrictions.
