@@ -82,7 +82,7 @@ private data class ShellMacro(val label: String, val command: String)
 
 private val RUNTIME_MACROS = listOf(
     ShellMacro("runtime files", "find . -maxdepth 2 -type f -print 2>/dev/null | head -n 80"),
-    ShellMacro("tail app logs", "for f in logs/*.log; do [ -f \"$f\" ] && tail -n 30 \"$f\"; done"),
+    ShellMacro("tail app logs", "for f in logs/*.log; do [ -f \"\$f\" ] && tail -n 30 \"\$f\"; done"),
     ShellMacro("list voice assets", "find voice -maxdepth 3 -type f -print 2>/dev/null | head -n 80"),
     ShellMacro("list model assets", "find models -maxdepth 2 -type f -print 2>/dev/null | head -n 80"),
     ShellMacro("runtime directories", "ls -la . voice vision models memory integrations data logs 2>&1"),
